@@ -39,7 +39,7 @@ fi
 
 VERSION=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' mygo.json | head -n 1)
 if [ -z "$VERSION" ]; then
-	VERSION="0.3.0"
+	VERSION="0.3.1"
 fi
 
 # Locate appimagetool: $APPIMAGETOOL, then PATH, then download the
