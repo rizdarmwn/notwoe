@@ -1430,10 +1430,10 @@ func (a *guiApp) view() {
 					// spoiler so the normal flow is choose image, choose
 					// device, click Write. The defaults are already right.
 					ui.Collapsible("Advanced options", a.advancedOpen, func() {
-						ui.Text("Partition layout").Style(fieldLabelStyle)
 						ui.Show(func() bool {
 							return a.modeIdx.Get() == 1
 						}, func() {
+							ui.Text("Partition layout").Style(fieldLabelStyle)
 							ui.Column().Style(optionsStyle).Children(func() {
 								var partSeg, bootSeg ui.Element
 								ui.Row().Style(s.Gap(12), s.Wrap(true), s.Align(s.Center)).Children(func() {

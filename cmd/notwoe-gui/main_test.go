@@ -2061,6 +2061,14 @@ func TestViewBulkModeRemoveAndReadd(t *testing.T) {
 	if err := tt.Click("Bulk mode — write this image to several devices"); err != nil {
 		t.Fatalf("enable bulk mode: %v (texts=%q)", err, tt.Texts())
 	}
+	// The "Partition layout" subheading belongs to Windows mode only:
+	// it must not show in DD mode even with the spoiler open.
+	openAdvanced(t, tt)
+	if tt.HasText("Partition layout") {
+		t.Errorf("partition layout heading visible in DD mode; texts=%q", tt.Texts())
+	}
+	// Back to the top so the tick clicks below search from offset 0.
+	tt.Scroll(ui.Point{X: 380, Y: 300}, 0, -100000)
 	// Tick the device: that alone selects it (no Add step).
 	scrollClick(t, tt, devicePath)
 	waitFor(t, tt, "device ticked", func() bool { return len(a.bulkTargets.Peek()) == 1 })
