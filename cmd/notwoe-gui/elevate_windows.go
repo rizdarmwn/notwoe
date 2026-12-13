@@ -21,7 +21,7 @@ var (
 // running unelevated; only the helper process is elevated. ShellExecute
 // cannot wait on the launched process, so waitable is false and
 // completion is detected via the helper's final progress-file line.
-func startElevatedHelper(reqFile, progFile string, _ string) (wait func() error, waitable bool, err error) {
+var startElevatedHelper = func(reqFile, progFile string, _ string) (wait func() error, waitable bool, err error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, false, fmt.Errorf("finding own executable: %w", err)

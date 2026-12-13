@@ -13,6 +13,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -1883,7 +1884,7 @@ func (a *guiApp) writeFailed(ctx *ui.Context, req writeRequest, err error) {
 			a.authError.Set("")
 			a.authOpen.Set(true)
 			a.phase.Set("Waiting for administrator password…")
-			a.setStatus("Waiting for administrator password…", 0)
+			a.setStatus("", 0) // phase line already says it; don't duplicate
 		})
 		return
 	}
@@ -1919,7 +1920,7 @@ func (a *guiApp) startBulkWrite() {
 	a.writing.Set(true)
 	a.progress.Set(0)
 	a.phase.Set("Preparing…")
-	a.setStatus("Preparing…", 0)
+	a.setStatus("", 0) // phase line already says it; don't duplicate
 	if a.win != nil {
 		a.win.SetProgressBar(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 	}
@@ -2065,7 +2066,7 @@ func (a *guiApp) startWrite() {
 	a.writing.Set(true)
 	a.progress.Set(0)
 	a.phase.Set("Preparing…")
-	a.setStatus("Preparing…", 0)
+	a.setStatus("", 0) // phase line already says it; don't duplicate
 	if a.win != nil {
 		a.win.SetProgressBar(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 	}
@@ -2115,16 +2116,46 @@ func (a *guiApp) startWrite() {
 	}()
 }
 
+// ipcTempDir returns a fresh directory for GUI↔helper IPC files
+// (request, progress, cancel). On Unix it is always directly under
+// /tmp, NOT $TMPDIR: $TMPDIR can point inside a private mount (an
+// AppImage runtime dir, a sandboxed session) that the elevated
+// helper's new session cannot see, so it fails with "opening
+// progress file: no such file or directory". /tmp is shared across
+// those sessions. The directory is made traversable so the helper
+// can reach the files whatever its uid mapping.
+func ipcTempDir() (string, error) {
+	base := os.TempDir()
+	if runtime.GOOS != "windows" {
+		base = "/tmp"
+	}
+	dir, err := os.MkdirTemp(base, "notwoe-ipc-*")
+	if err != nil && base != os.TempDir() {
+		// /tmp unusable (rare): fall back to the session temp dir.
+		dir, err = os.MkdirTemp(os.TempDir(), "notwoe-ipc-*")
+	}
+	if err != nil {
+		return "", err
+	}
+	_ = os.Chmod(dir, 0o755)
+	return dir, nil
+}
+
 // runElevatedHelper runs the write in an elevated helper process
 // (the write-helper subcommand of this binary, started via pkexec /
 // an administrator prompt / UAC) and streams its progress back through
 // onProgress. The GUI process itself stays unprivileged and open.
 func (a *guiApp) runElevatedHelper(req writeRequest, password string, onProgress func(frac float64, phase string)) (string, error) {
-	reqFile, err := os.CreateTemp("", "notwoe-write-*.json")
+	ipcDir, err := ipcTempDir()
 	if err != nil {
 		return "", err
 	}
-	defer os.Remove(reqFile.Name())
+	defer os.RemoveAll(ipcDir)
+	reqPath := filepath.Join(ipcDir, "request.json")
+	reqFile, err := os.OpenFile(reqPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return "", err
+	}
 	data, err := json.Marshal(fromRequest(req))
 	if err != nil {
 		reqFile.Close()
@@ -2136,15 +2167,14 @@ func (a *guiApp) runElevatedHelper(req writeRequest, password string, onProgress
 	}
 	reqFile.Close()
 
-	progFile, err := os.CreateTemp("", "notwoe-progress-*.jsonl")
+	progPath := filepath.Join(ipcDir, "progress.jsonl")
+	progFile, err := os.OpenFile(progPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
 		return "", err
 	}
-	progPath := progFile.Name()
 	progFile.Close()
-	defer os.Remove(progPath)
 
-	wait, waitable, err := startElevatedHelper(reqFile.Name(), progPath, password)
+	wait, waitable, err := startElevatedHelper(reqPath, progPath, password)
 	if err != nil {
 		return "", fmt.Errorf("starting elevated writer: %w", err)
 	}
@@ -2154,8 +2184,7 @@ func (a *guiApp) runElevatedHelper(req writeRequest, password string, onProgress
 		go func() { doneCh <- wait() }()
 	}
 
-	cancelPath := progPath + ".cancel"
-	defer os.Remove(cancelPath)
+	cancelPath := progPath + ".cancel" // cleaned up with ipcDir
 
 	var offset int64
 	deadline := time.Now().Add(30 * time.Minute)
@@ -2166,43 +2195,58 @@ func (a *guiApp) runElevatedHelper(req writeRequest, password string, onProgress
 		if a.cancelOp.Load() {
 			_ = os.WriteFile(cancelPath, []byte("cancel\n"), 0o644)
 		}
-		// Drain any new progress lines.
-		if f, err := os.Open(progPath); err == nil {
-			if _, err := f.Seek(offset, 0); err == nil {
-				raw, _ := io.ReadAll(f)
-				text := string(raw)
-				if !strings.HasSuffix(text, "\n") {
-					if i := strings.LastIndexByte(text, '\n'); i >= 0 {
-						text = text[:i+1]
-					} else {
-						text = ""
-					}
-				}
-				offset += int64(len(text))
-				for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
-					if line == "" {
-						continue
-					}
-					var pr helperProgress
-					if json.Unmarshal([]byte(line), &pr) != nil {
-						continue
-					}
-					if pr.Finished {
-						f.Close()
-						if pr.Error != "" {
-							return "", fmt.Errorf("%s", pr.Error)
-						}
-						return pr.Result, nil
-					}
-					if onProgress != nil {
-						onProgress(pr.Fraction, pr.Phase)
-					}
+		// drain reads any new complete progress lines. done reports
+		// whether the finished line was seen.
+		drain := func() (done bool, result string, err error) {
+			f, oerr := os.Open(progPath)
+			if oerr != nil {
+				return false, "", nil
+			}
+			defer f.Close()
+			if _, serr := f.Seek(offset, 0); serr != nil {
+				return false, "", nil
+			}
+			raw, _ := io.ReadAll(f)
+			text := string(raw)
+			if !strings.HasSuffix(text, "\n") {
+				if i := strings.LastIndexByte(text, '\n'); i >= 0 {
+					text = text[:i+1]
+				} else {
+					text = ""
 				}
 			}
-			f.Close()
+			offset += int64(len(text))
+			for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
+				if line == "" {
+					continue
+				}
+				var pr helperProgress
+				if json.Unmarshal([]byte(line), &pr) != nil {
+					continue
+				}
+				if pr.Finished {
+					if pr.Error != "" {
+						return true, "", fmt.Errorf("%s", pr.Error)
+					}
+					return true, pr.Result, nil
+				}
+				if onProgress != nil {
+					onProgress(pr.Fraction, pr.Phase)
+				}
+			}
+			return false, "", nil
+		}
+		if done, result, derr := drain(); done {
+			return result, derr
 		}
 		select {
 		case werr := <-doneCh:
+			// The helper may have written its finished line and
+			// exited between the drain above and this select:
+			// drain once more before declaring no result.
+			if done, result, derr := drain(); done {
+				return result, derr
+			}
 			if werr != nil {
 				return "", werr
 			}
@@ -2265,7 +2309,7 @@ func (a *guiApp) startRepair() {
 	a.writing.Set(true)
 	a.progress.Set(0)
 	a.phase.Set("Preparing…")
-	a.setStatus("Preparing…", 0)
+	a.setStatus("", 0) // phase line already says it; don't duplicate
 	if a.win != nil {
 		a.win.SetProgressBar(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 	}
@@ -2333,7 +2377,7 @@ func (a *guiApp) startCheck() {
 	a.writing.Set(true)
 	a.progress.Set(0)
 	a.phase.Set("Preparing…")
-	a.setStatus("Preparing…", 0)
+	a.setStatus("", 0) // phase line already says it; don't duplicate
 	if a.win != nil {
 		a.win.SetProgressBar(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 	}

@@ -16,7 +16,7 @@ import (
 // unprivileged; only the helper process is root. wait blocks until the
 // helper exits and reports pkexec's stderr (e.g. authentication cancelled)
 // on failure. waitable is true: the process can be waited on.
-func startElevatedHelper(reqFile, progFile string, password string) (wait func() error, waitable bool, err error) {
+var startElevatedHelper = func(reqFile, progFile string, password string) (wait func() error, waitable bool, err error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, false, fmt.Errorf("finding own executable: %w", err)

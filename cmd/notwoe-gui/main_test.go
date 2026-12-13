@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1711,6 +1712,56 @@ func TestUpdateButtonLabel(t *testing.T) {
 // Theme.SetSource needs the running app loop, so it cannot be
 // exercised here); this pins that the view renders under a simulated
 // dark desktop appearance.
+// Regression: a helper that writes its finished line and exits
+// between the GUI's progress poll and its done-channel check used to
+// be reported as "elevated writer exited without a result".
+func TestRunElevatedHelperFastFinishRace(t *testing.T) {
+	orig := startElevatedHelper
+	defer func() { startElevatedHelper = orig }()
+	startElevatedHelper = func(reqFile, progFile, password string) (func() error, bool, error) {
+		wrote := make(chan struct{})
+		go func() {
+			defer close(wrote)
+			_ = os.WriteFile(progFile, []byte("{\"fraction\":1,\"phase\":\"done\",\"finished\":true,\"result\":\"Done. Wrote stubbed fast\"}\n"), 0o644)
+		}()
+		wait := func() error {
+			<-wrote // exit only after the finished line is on disk
+			return nil
+		}
+		return wait, true, nil
+	}
+	a := newApp()
+	res, err := a.runElevatedHelper(writeRequest{imagePath: "x.iso", devicePath: "y.img"}, "pw", nil)
+	if err != nil {
+		t.Fatalf("runElevatedHelper err=%v, want the finished result", err)
+	}
+	if !strings.Contains(res, "stubbed fast") {
+		t.Errorf("result=%q, want stubbed fast result", res)
+	}
+}
+
+func TestIpcTempDir(t *testing.T) {
+	// Even with TMPDIR pointing at a private dir (AppImage-style),
+	// the IPC dir for the elevated helper must land in shared /tmp
+	// on Unix, or the helper cannot open the progress file.
+	t.Setenv("TMPDIR", "/nonexistent-private-tmpdir")
+	dir, err := ipcTempDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	if runtime.GOOS != "windows" && !strings.HasPrefix(dir, "/tmp/") {
+		t.Errorf("ipc dir = %q, want under /tmp (ignoring TMPDIR)", dir)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o001 == 0 {
+		t.Errorf("ipc dir mode %v: want other-traversable for the elevated helper", info.Mode().Perm())
+	}
+}
+
 func TestViewDarkThemeRenders(t *testing.T) {
 	isoPath := windowsTestISO(t)
 	devicePath := makeSparseFile(t, 16<<20)
