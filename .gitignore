@@ -1,0 +1,7 @@
+/notwoe
+/notwoe.exe
+/notwoe-windows-*
+/notwoe-darwin-*
+/notwoe-linux-*
+*.img
+*.iso

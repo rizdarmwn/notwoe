@@ -1,0 +1,138 @@
+package main
+
+// DD mode: raw byte-for-byte image copy (Caligula-style) with SHA-256
+// verification. Works with any image (ISO9660, UDF, raw .img, ...).
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+)
+
+type ddOptions struct {
+	Verify   bool
+	Progress *progressReporter
+}
+
+type ddResult struct {
+	BytesWritten int64
+	SourceSHA256 string
+	DeviceSHA256 string
+	Verified     bool
+}
+
+type hashReader struct {
+	r    io.Reader
+	h    io.Writer
+	prog *progressReporter
+	err  error
+}
+
+func (hr *hashReader) Read(p []byte) (int, error) {
+	if hr.err != nil {
+		return 0, hr.err
+	}
+	n, err := hr.r.Read(p)
+	if n > 0 {
+		if _, werr := hr.h.Write(p[:n]); werr != nil {
+			hr.err = werr
+			return 0, werr
+		}
+		if hr.prog != nil {
+			hr.prog.Add(int64(n))
+		}
+	}
+	return n, err
+}
+
+func sourceFileSize(f *os.File, info os.FileInfo) (int64, error) {
+	if info.Mode().IsRegular() {
+		return info.Size(), nil
+	}
+	return determineDeviceSize(f, false)
+}
+
+// writeDDImage copies the whole source image to the start of dev.
+func writeDDImage(srcPath string, dev *blockDevice, opts ddOptions) (ddResult, error) {
+	var res ddResult
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return res, err
+	}
+	defer src.Close()
+	info, err := src.Stat()
+	if err != nil {
+		return res, err
+	}
+	srcSize, err := sourceFileSize(src, info)
+	if err != nil {
+		return res, fmt.Errorf("cannot determine source size: %w", err)
+	}
+	if srcSize < 0 {
+		return res, fmt.Errorf("invalid source size %d", srcSize)
+	}
+	if !dev.isRegular && srcSize > dev.Size() {
+		return res, fmt.Errorf("image (%s) is larger than device %s (%s)", formatBytes(srcSize), dev.path, formatBytes(dev.Size()))
+	}
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		return res, err
+	}
+	if _, err := dev.file.Seek(0, io.SeekStart); err != nil {
+		return res, err
+	}
+	prog := opts.Progress
+	if prog != nil {
+		verifyBytes := int64(0)
+		if opts.Verify {
+			verifyBytes = srcSize
+		}
+		prog.SetTotal(srcSize + verifyBytes)
+		prog.StartPhase("Writing image (DD)", srcSize)
+	}
+	h := sha256.New()
+	hr := &hashReader{r: src, h: h, prog: prog}
+	buf := make([]byte, 4<<20)
+	written, err := io.CopyBuffer(dev.file, hr, buf)
+	if err != nil {
+		return res, fmt.Errorf("writing %s: %w", dev.path, err)
+	}
+	if written != srcSize {
+		return res, fmt.Errorf("short write: %d of %d bytes written to %s", written, srcSize, dev.path)
+	}
+	res.BytesWritten = written
+	res.SourceSHA256 = hex.EncodeToString(h.Sum(nil))
+	if prog != nil {
+		prog.EndPhase()
+	}
+	if err := dev.Sync(); err != nil {
+		return res, fmt.Errorf("syncing %s: %w", dev.path, err)
+	}
+	if opts.Verify {
+		if prog != nil {
+			prog.StartPhase("Verifying (SHA-256 read-back)", srcSize)
+		}
+		if _, err := src.Seek(0, io.SeekStart); err != nil {
+			return res, err
+		}
+		if _, err := dev.file.Seek(0, io.SeekStart); err != nil {
+			return res, err
+		}
+		dh := sha256.New()
+		hr2 := &hashReader{r: io.LimitReader(dev.file, srcSize), h: dh, prog: prog}
+		if _, err := io.CopyBuffer(io.Discard, hr2, buf); err != nil {
+			return res, fmt.Errorf("reading back %s for verification: %w", dev.path, err)
+		}
+		res.DeviceSHA256 = hex.EncodeToString(dh.Sum(nil))
+		if res.DeviceSHA256 != res.SourceSHA256 {
+			return res, fmt.Errorf("verification failed: device SHA-256 %s != source SHA-256 %s", res.DeviceSHA256, res.SourceSHA256)
+		}
+		res.Verified = true
+		if prog != nil {
+			prog.EndPhase()
+		}
+	}
+	rereadPartitions(dev)
+	return res, nil
+}
