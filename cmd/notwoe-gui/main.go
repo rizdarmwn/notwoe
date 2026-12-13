@@ -1092,11 +1092,14 @@ func (a *guiApp) view() {
 							ui.Text("Browse…")
 						}).OnClick(browseImage)
 					})
-					imgHint := ui.Text("ISO, IMG or BIN file to write to the device.").Style(mutedStyle)
-					imgInput.DescribedBy(imgHint)
-					ui.Show(func() bool { return strings.TrimSpace(a.imagePath.Get()) == "" }, func() {
-						ui.Link("Need Windows 11? Download it from Microsoft ↗", windows11DownloadURL).Style(mutedStyle).Tooltip("Open Microsoft's Windows 11 download page in your browser")
+					var imgHint ui.Element
+					ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+						imgHint = ui.Text("ISO, IMG or BIN file to write to the device.").Style(mutedStyle, s.Grow(1))
+						ui.Show(func() bool { return strings.TrimSpace(a.imagePath.Get()) == "" }, func() {
+							ui.Link("Need Windows 11? Download it from Microsoft ↗", windows11DownloadURL).Style(mutedStyle).Tooltip("Open Microsoft's Windows 11 download page in your browser")
+						})
 					})
+					imgInput.DescribedBy(imgHint)
 				})
 				ui.Errored(func(err error, reset func()) {
 					ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
