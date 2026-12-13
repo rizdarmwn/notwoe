@@ -1,11 +1,17 @@
 package notwoe
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"strings"
 	"time"
 )
+
+// ErrCancelled is returned by the write operations when the caller's
+// ProgressReporter cancellation hook (see CancelWhen) reports that the
+// operation should stop. The device may be only partially written.
+var ErrCancelled = errors.New("write cancelled")
 
 // ProgressReporter renders phase-based progress to a writer (stderr).
 type ProgressReporter struct {
@@ -20,6 +26,7 @@ type ProgressReporter struct {
 	lastPct    int
 	lastNotify time.Time
 	onProgress func(fraction float64, phase string, done, total int64)
+	cancelWhen func() bool
 }
 
 func NewProgress(w io.Writer, tty bool, total int64) *ProgressReporter {
@@ -39,6 +46,24 @@ func (p *ProgressReporter) SetTotal(total int64) {
 func (p *ProgressReporter) OnProgress(fn func(fraction float64, phase string, done, total int64)) *ProgressReporter {
 	p.onProgress = fn
 	return p
+}
+
+// CancelWhen registers fn as the cancellation check for a write
+// operation: the copy loops poll it between chunks and abort with
+// ErrCancelled as soon as it reports true. fn must be cheap and safe to
+// call from the goroutine performing the write. With no hook registered
+// (the CLI default) an operation is never cancelled this way.
+func (p *ProgressReporter) CancelWhen(fn func() bool) *ProgressReporter {
+	if p != nil {
+		p.cancelWhen = fn
+	}
+	return p
+}
+
+// Cancelled reports whether the registered cancellation hook asks the
+// operation to stop. A nil reporter or hook never cancels.
+func (p *ProgressReporter) Cancelled() bool {
+	return p != nil && p.cancelWhen != nil && p.cancelWhen()
 }
 
 func (p *ProgressReporter) notify(force bool) {

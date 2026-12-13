@@ -526,6 +526,52 @@ func (b *isoBackend) walkTree(rootRecord []byte) ([]SourceFile, error) {
 	return files, nil
 }
 
+func (b *isoBackend) openReaderAt(f SourceFile) (io.ReaderAt, error) {
+	extents, ok := f.ref.([]isoExtent)
+	if !ok {
+		return nil, fmt.Errorf("internal: bad ISO extent reference for %s", f.Path)
+	}
+	return &extentReaderAt{ra: b.f, extents: extents, size: f.Size}, nil
+}
+
+// extentReaderAt reads concatenated ISO extents at arbitrary offsets.
+type extentReaderAt struct {
+	ra      io.ReaderAt
+	extents []isoExtent
+	size    int64
+}
+
+func (r *extentReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, fmt.Errorf("negative offset %d", off)
+	}
+	if off >= r.size {
+		return 0, io.EOF
+	}
+	var done int
+	var segStart int64
+	for _, e := range r.extents {
+		segEnd := segStart + e.length
+		if off < segEnd && done < len(p) {
+			start := max(off, segStart)
+			want := int(min(segEnd-start, int64(len(p)-done)))
+			n, err := r.ra.ReadAt(p[done:done+want], int64(e.lba)*isoSectorSize+(start-segStart))
+			done += n
+			if err != nil {
+				return done, err
+			}
+		}
+		segStart = segEnd
+		if done >= len(p) {
+			break
+		}
+	}
+	if done < len(p) {
+		return done, io.EOF
+	}
+	return done, nil
+}
+
 func (b *isoBackend) openFile(f SourceFile) (io.ReadCloser, error) {
 	extents, ok := f.ref.([]isoExtent)
 	if !ok {

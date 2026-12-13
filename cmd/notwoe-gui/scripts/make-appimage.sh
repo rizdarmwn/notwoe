@@ -9,6 +9,12 @@
 # The resulting AppImage contains the notwoe binary, desktop entry and icon.
 # Like the .deb/.rpm packages, it needs GTK 4.14 or newer on the host
 # (MyGo loads GTK at run time); the binary itself only links libc/libdl.
+#
+# The AppImage embeds gh-releases-zsync update information pointing at
+# the public GitHub repository's releases, so AppImage updaters (e.g.
+# AppImageUpdate) fetch the newest portable AppImage asset straight
+# from GitHub Releases. Override with $UPDATE_INFO to target another
+# repository or a non-"latest" tag channel.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -67,8 +73,22 @@ cp build/linux-amd64/notwoe-512x512.png "$APPDIR/notwoe.png"
 ln -s usr/bin/notwoe "$APPDIR/AppRun"
 
 OUT="build/appimage/notwoe-$VERSION-$ARCH-portable.AppImage"
-echo "make-appimage: building $OUT with $TOOL"
-ARCH="$ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" -n "$APPDIR" "$OUT"
+# Update information for gh-releases-zsync updaters: owner|repo|channel
+# plus the asset glob (see https://github.com/AppImageCommunity/
+# gh-releases-zsync). The release must publish the AppImage under a
+# name matching *portable*.AppImage for updates to resolve.
+UPDATE_INFO="${UPDATE_INFO:-gh-releases-zsync|rizdarmwn|notwoe|latest|*portable*.AppImage}"
+echo "make-appimage: building $OUT with $TOOL (update info: $UPDATE_INFO)"
+ARCH="$ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" -n -u "$UPDATE_INFO" "$APPDIR" "$OUT"
 chmod +x "$OUT"
-echo "make-appimage: wrote $OUT ($(du -h "$OUT" | cut -f1))"
+# appimagetool drops the .zsync sidecar in the current directory when
+# update information is provided; keep it next to the AppImage so both
+# files can be uploaded to the GitHub release together (the .zsync
+# enables delta updates for gh-releases-zsync updaters).
+ZSYNC="notwoe-$VERSION-$ARCH-portable.AppImage.zsync"
+if [ -f "$ZSYNC" ]; then
+	mv "$ZSYNC" "build/appimage/$ZSYNC"
+fi
+echo "make-appimage: wrote $OUT ($(du -h "$OUT" | cut -f1)) (updates via gh-releases-zsync from GitHub Releases)"
+echo "make-appimage: upload $OUT and build/appimage/$ZSYNC to the GitHub release"
 echo "make-appimage: note: needs GTK 4.14+ installed on the host, like the .deb/.rpm packages"

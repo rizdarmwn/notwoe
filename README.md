@@ -13,26 +13,39 @@ stdlib-only library; the GUI's only third-party dependency is
 | `windows` | Partitioned layout for Windows installation media (below). |
 | `auto` (default) | `windows` when the image is detected as Windows installation media, otherwise `dd`. |
 
-**Windows mode layout** (preflight first; refuses undersized
-devices before writing):
+**Windows mode layouts** (preflight first; refuses undersized
+devices before writing). Partition table written **last** (after
+sync); the result is SHA-256-verified on read-back by default.
 
-1. **FAT32 ESP** (GPT `C12A7328-…` or MBR `0xEF`, bootable) — the
-   ISO's `efi/` and `boot/` trees, `bootmgr[.efi]`,
-   `sources/boot.wim`/`.sdi`.
-2. **exFAT data partition** (GPT Microsoft Basic Data or MBR
-   `0x07`) — the complete ISO contents, `install.wim`/`install.esd`
-   unsplit.
-3. Partition table written **last** (after sync); both partitions
-   SHA-256-verified on read-back by default.
+- `standard` (default): **FAT32 ESP** (GPT `C12A7328-…` or MBR
+  `0xEF`) with the ISO's `efi/` and `boot/` trees, `bootmgr[.efi]`,
+  `sources/boot.wim`/`.sdi`; plus a data partition (**exFAT** by
+  default, FAT32 optionally) with the complete ISO contents,
+  `install.wim`/`install.esd` unsplit.
+- `single-fat32`: one FAT32 partition holding everything. An
+  `install.wim` over FAT32's 4 GiB-1 limit is split into
+  `install.swm`, `install2.swm`, … parts (solid ESDs cannot be
+  split; use the standard layout for those).
+
+**Boot mode:** `uefi` (default) targets UEFI firmware. `legacy`
+requires MBR and installs original MBR/VBR boot code (see
+`bootcode/`) so BIOS firmware chainloads `bootmgr` from the FAT32
+volume; verified under SeaBIOS/QEMU against this project's test
+ISO (same Windows logo as booting the ISO directly).
 
 Notes:
 
 - exFAT instead of NTFS: it has no 4 GiB file limit (no WIM
   splitting needed), WinPE ships an exFAT driver, and the layout
   is validated with `fsck.exfat` and the kernel exFAT driver.
-- **UEFI only** — legacy BIOS would need Microsoft's proprietary
-  boot code, which notwoe doesn't embed. `--partition-style mbr`
-  is for older UEFI firmware.
+- `notwoe repair` rewrites only a device's ESP from an image
+  (bootloader repair), leaving other partitions untouched; it
+  refuses single-partition devices.
+- **Flash check:** `notwoe check --device <dev>` (or **Check flash**
+  in the GUI) writes position-dependent test patterns to every
+  block and reads them back — it detects bad blocks and
+  fake-capacity flash, and is destructive. `--check-flash` runs
+  the same check before a write.
 - Windows To Go is out of scope.
 
 **Image reading:** UDF (exact names, preferred on bridge discs) with automatic
@@ -57,7 +70,9 @@ confirms (or pass `--yes`).
 
 `cmd/notwoe-gui` is a [MyGo](https://mygo.run/) native-UI frontend (Go views,
 GPU-drawn, no webview) over the same backend: image/device pickers, DD/Windows
-mode (auto-selected on image load, overridable), confirmation dialog with the
+mode (auto-selected from the image contents on load, overridable; including
+single-FAT32 and legacy BIOS options, bootloader repair, and a flash
+integrity check), confirmation dialog with the
 full plan, progress bar + taskbar progress. Devices are removable-only and
 re-checked automatically every 10 seconds.
 
@@ -77,6 +92,20 @@ the display session).
 
 MyGo itself has no AppImage output (Linux formats are `deb`/`rpm`/`pkgbuild`),
 hence the wrapper script; like the packages it needs GTK 4.14+ on the host.
+The AppImage embeds [gh-releases-zsync](https://github.com/AppImageCommunity/gh-releases-zsync)
+update information for the public GitHub repository, so AppImage updaters
+fetch the newest portable AppImage straight from
+[GitHub Releases](https://github.com/rizdarmwn/notwoe/releases).
+
+## Updates
+
+Both frontends check the latest stable release on the public GitHub
+repository — anonymously, no token needed — in the GUI footer (with a
+link to the release page; on an AppImage the button offers the new
+AppImage download) and on the CLI via `notwoe check-update`. The
+AppImage itself also carries gh-releases-zsync update information
+pointing at GitHub Releases, so external AppImage updaters can update
+it in place.
 
 ## CLI
 
@@ -84,18 +113,27 @@ hence the wrapper script; like the packages it needs GTK 4.14+ on the host.
 notwoe list [--json]
 notwoe info <image> [--files] [--json]
 notwoe write --image <path> --device <path> [flags]
+notwoe repair --image <path> --device <path> [flags]
+notwoe check --device <path> [--passes N] [flags]
+notwoe check-update [--json]
 ```
 
 | Flag | Meaning |
 | --- | --- |
 | `--image`, `-i` / `--device`, `-d` | Source image / target device or disk-image file (required) |
 | `--mode auto\|dd\|windows` | Default `auto` |
+| `--layout standard\|single-fat32` | Windows mode layout (default `standard`) |
+| `--boot-mode uefi\|legacy` | Windows mode boot (default `uefi`; `legacy` requires MBR) |
 | `--partition-style gpt\|mbr` | Windows mode (default `gpt`) |
+| `--data-format exfat\|fat32` | Standard-layout data partition (default `exfat`) |
+| `--split-part-size` | Max `install.swm` part in single-FAT32 (default 4 GiB-1) |
+| `--esp-cluster-size`, `--data-cluster-size` | Cluster sizes, e.g. `4KiB` (auto by default) |
 | `--label`, `--esp-size`, `--device-size` | Volume label; ESP size; size for a new/empty image file (e.g. `512MiB`, `16G` — binary suffixes) |
 | `--yes` | Skip confirmation |
 | `--force` | Allow mounted devices, resizing image files, forced Windows mode |
 | `--force-system-disk` | Allow overwriting the disk containing `/` |
 | `--skip-verify` | Skip SHA-256 read-back |
+| `--check-flash`, `--integrity-passes N` | Bad-block/flash-integrity check before writing (1–8 passes, default 1) |
 | `--allow-non-windows` | Windows mode on non-Windows images |
 
 ## Safety

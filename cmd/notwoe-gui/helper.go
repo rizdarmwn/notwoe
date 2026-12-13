@@ -16,48 +16,72 @@ import (
 )
 
 type helperRequest struct {
-	ImagePath      string `json:"imagePath"`
-	DevicePath     string `json:"devicePath"`
-	Mode           string `json:"mode"`
-	PartitionStyle string `json:"partitionStyle"`
-	DataFormat     string `json:"dataFormat"`
-	Label          string `json:"label"`
-	ESPSize        int64  `json:"espSize"`
-	DeviceSize     int64  `json:"deviceSize"`
-	Force          bool   `json:"force"`
-	ForceSystem    bool   `json:"forceSystem"`
-	Verify         bool   `json:"verify"`
+	Action          string `json:"action,omitempty"` // "write" (default) or "repair"
+	ImagePath       string `json:"imagePath"`
+	DevicePath      string `json:"devicePath"`
+	Mode            string `json:"mode"`
+	Layout          string `json:"layout,omitempty"`
+	BootMode        string `json:"bootMode,omitempty"`
+	PartitionStyle  string `json:"partitionStyle"`
+	DataFormat      string `json:"dataFormat"`
+	Label           string `json:"label"`
+	ESPSize         int64  `json:"espSize"`
+	ESPClusterSize  int64  `json:"espClusterSize,omitempty"`
+	DataClusterSize int64  `json:"dataClusterSize,omitempty"`
+	SplitPartSize   int64  `json:"splitPartSize,omitempty"`
+	DeviceSize      int64  `json:"deviceSize"`
+	Force           bool   `json:"force"`
+	ForceSystem     bool   `json:"forceSystem"`
+	Verify          bool   `json:"verify"`
+	CheckIntegrity  bool   `json:"checkIntegrity,omitempty"`
+	IntegrityPasses int    `json:"integrityPasses,omitempty"`
 }
 
 func (h helperRequest) toRequest() writeRequest {
 	return writeRequest{
-		imagePath:      h.ImagePath,
-		devicePath:     h.DevicePath,
-		mode:           h.Mode,
-		partitionStyle: h.PartitionStyle,
-		dataFormat:     h.DataFormat,
-		label:          h.Label,
-		espSize:        h.ESPSize,
-		deviceSize:     h.DeviceSize,
-		force:          h.Force,
-		forceSystem:    h.ForceSystem,
-		verify:         h.Verify,
+		imagePath:       h.ImagePath,
+		devicePath:      h.DevicePath,
+		mode:            h.Mode,
+		layout:          h.Layout,
+		bootMode:        h.BootMode,
+		partitionStyle:  h.PartitionStyle,
+		dataFormat:      h.DataFormat,
+		label:           h.Label,
+		espSize:         h.ESPSize,
+		espClusterSize:  h.ESPClusterSize,
+		dataClusterSize: h.DataClusterSize,
+		splitPartSize:   h.SplitPartSize,
+		deviceSize:      h.DeviceSize,
+		force:           h.Force,
+		forceSystem:     h.ForceSystem,
+		verify:          h.Verify,
+		checkIntegrity:  h.CheckIntegrity,
+		integrityPasses: h.IntegrityPasses,
+		action:          h.Action,
 	}
 }
 
 func fromRequest(r writeRequest) helperRequest {
 	return helperRequest{
-		ImagePath:      r.imagePath,
-		DevicePath:     r.devicePath,
-		Mode:           r.mode,
-		PartitionStyle: r.partitionStyle,
-		DataFormat:     r.dataFormat,
-		Label:          r.label,
-		ESPSize:        r.espSize,
-		DeviceSize:     r.deviceSize,
-		Force:          r.force,
-		ForceSystem:    r.forceSystem,
-		Verify:         r.verify,
+		ImagePath:       r.imagePath,
+		DevicePath:      r.devicePath,
+		Mode:            r.mode,
+		Layout:          r.layout,
+		BootMode:        r.bootMode,
+		PartitionStyle:  r.partitionStyle,
+		DataFormat:      r.dataFormat,
+		Label:           r.label,
+		ESPSize:         r.espSize,
+		ESPClusterSize:  r.espClusterSize,
+		DataClusterSize: r.dataClusterSize,
+		SplitPartSize:   r.splitPartSize,
+		DeviceSize:      r.deviceSize,
+		Force:           r.force,
+		ForceSystem:     r.forceSystem,
+		Verify:          r.verify,
+		CheckIntegrity:  r.checkIntegrity,
+		IntegrityPasses: r.integrityPasses,
+		Action:          r.action,
 	}
 }
 
@@ -101,14 +125,36 @@ func runWriteHelper(reqPath, progPath string) int {
 	if err := json.Unmarshal(data, &hreq); err != nil {
 		return fail(fmt.Errorf("parsing request: %w", err))
 	}
-	prep, err := prepareWrite(hreq.toRequest())
-	if err != nil {
-		return fail(err)
-	}
 	prog := notwoe.NewProgress(nil, false, 0).OnProgress(func(frac float64, phase string, done, total int64) {
 		emit(helperProgress{Fraction: frac, Phase: phase, Done: done, Total: total})
+	}).CancelWhen(func() bool {
+		// The unprivileged GUI creates this file when the user cancels;
+		// the write loops poll it between chunks and stop with
+		// ErrCancelled, which the GUI maps back to its cancelled state.
+		_, err := os.Stat(progPath + ".cancel")
+		return err == nil
 	})
-	result, err := prep.execute(prog)
+	var result string
+	if hreq.Action == "repair" {
+		var prep *preparedRepair
+		prep, err = prepareRepair(hreq.toRequest())
+		if err == nil {
+			defer prep.close()
+			result, err = prep.executeRepair(prog)
+		}
+	} else if hreq.Action == "check" {
+		var prep *preparedCheck
+		prep, err = prepareCheck(hreq.toRequest())
+		if err == nil {
+			result, err = prep.executeCheck(prog)
+		}
+	} else {
+		var prep *preparedWrite
+		prep, err = prepareWrite(hreq.toRequest())
+		if err == nil {
+			result, err = prep.execute(prog)
+		}
+	}
 	prog.Finish()
 	if err != nil {
 		return fail(err)

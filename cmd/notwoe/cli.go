@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -42,6 +43,59 @@ func parseFlagsInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
 		}
 	}
 	return pos, nil
+}
+
+type checkUpdateJSON struct {
+	CurrentVersion  string `json:"current_version"`
+	LatestVersion   string `json:"latest_version"`
+	UpdateAvailable bool   `json:"update_available"`
+	URL             string `json:"url,omitempty"`
+	PublishedAt     string `json:"published_at,omitempty"`
+}
+
+func runCheckUpdate(args []string, stdout, stderr io.Writer) int {
+	var asJSON bool
+	fs := newFlagSet("check-update", stderr, "Usage: notwoe check-update [--json]\n")
+	fs.BoolVar(&asJSON, "json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	info, err := notwoe.CheckLatestRelease(context.Background())
+	if err != nil {
+		fmt.Fprintf(stderr, "notwoe: checking for updates: %v\n", err)
+		return 1
+	}
+	available := notwoe.UpdateAvailable(notwoe.Version, info.TagName)
+	if asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		out := checkUpdateJSON{
+			CurrentVersion:  notwoe.Version,
+			LatestVersion:   info.TagName,
+			UpdateAvailable: available,
+			URL:             info.HTMLURL,
+			PublishedAt:     info.PublishedAt,
+		}
+		if err := enc.Encode(out); err != nil {
+			fmt.Fprintf(stderr, "notwoe: writing JSON: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+	if available {
+		if notwoe.IsAppImage() {
+			fmt.Fprintf(stdout, "Update available: %s (you have %s)\nDownload the new AppImage from GitHub Releases:\n%s\n", info.TagName, notwoe.Version, info.HTMLURL)
+			return 0
+		}
+		fmt.Fprintf(stdout, "Update available: %s (you have %s)\n%s\n", info.TagName, notwoe.Version, info.HTMLURL)
+		return 0
+	}
+	if _, ok := notwoe.CompareVersions(notwoe.Version, info.TagName); !ok {
+		fmt.Fprintf(stdout, "Current version: %s (development build)\nLatest release: %s\n%s\n", notwoe.Version, info.TagName, info.HTMLURL)
+		return 0
+	}
+	fmt.Fprintf(stdout, "You're up to date (%s).\n", notwoe.Version)
+	return 0
 }
 
 func runList(args []string, stdout, stderr io.Writer) int {

@@ -81,3 +81,13 @@ func TestListCommand(t *testing.T) {
 		t.Fatalf("list JSON invalid: %v", err)
 	}
 }
+
+func TestCheckUpdateListedInHelp(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"--help"}, bytes.NewReader(nil), &stdout, &stderr); code != 0 {
+		t.Fatalf("help exit=%d", code)
+	}
+	if !strings.Contains(stdout.String(), "check-update") {
+		t.Errorf("help does not list check-update:\n%s", stdout.String())
+	}
+}

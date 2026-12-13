@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -94,7 +95,7 @@ func newTestApp(devicePath string, deviceSize int64, confirmSummary *string) *gu
 	fake := notwoe.DeviceInfo{Name: "fake0", Path: devicePath, Size: deviceSize, Removable: true, Model: "FakeDisk"}
 	a.listDevices = func() ([]notwoe.DeviceInfo, error) { return []notwoe.DeviceInfo{fake}, nil }
 	a.pickImage = func() (string, error) { return "", nil }
-	a.confirm = func(summary string) bool {
+	a.confirm = func(kind, summary string) bool {
 		if confirmSummary != nil {
 			*confirmSummary = summary
 		}
@@ -173,15 +174,44 @@ func TestAutoModeText(t *testing.T) {
 		want                          string
 	}{
 		{"not loaded", false, false, false, "Choose an image"},
-		{"auto windows", true, true, true, "Auto-selected: Windows"},
-		{"auto dd", true, false, true, "Auto-selected: DD"},
-		{"manual", false, true, true, "Selected manually."},
+		{"auto windows", true, true, true, "Automatic: Windows mode"},
+		{"auto dd", true, false, true, "Automatic: DD mode"},
+		{"manual", false, true, true, "selected manually"},
 	}
 	for _, c := range cases {
 		if got := autoModeText(c.modeIsAuto, c.isWindows, c.loaded); !strings.Contains(got, c.want) {
 			t.Errorf("%s: got %q want substring %q", c.name, got, c.want)
 		}
 	}
+}
+
+// openAdvanced expands the "Advanced options" spoiler that hides the
+// Windows options, verify/flash checkboxes and overrides.
+func openAdvanced(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	// The trigger sits below the fold; where exactly it becomes
+	// clickable varies with footer state (Retry button vs slim link),
+	// so search for it, then normalize the scroll offset to 320 DIPs
+	// so callers' own scroll amounts stay deterministic.
+	pt := ui.Point{X: 380, Y: 300}
+	tt.Scroll(pt, 0, -100000)
+	opened := false
+	for i := 0; i < 16 && !opened; i++ {
+		if err := tt.Click("Advanced options"); err == nil {
+			opened = true
+			break
+		}
+		tt.Scroll(pt, 0, 60)
+	}
+	if !opened {
+		t.Fatalf("open advanced options: trigger never clickable (texts=%q)", tt.Texts())
+	}
+	tt.Scroll(pt, 0, -100000)
+	tt.Scroll(pt, 0, 320)
+	// Let the panel's open animation settle before callers scroll/click
+	// to controls deep inside it.
+	tt.Advance(300 * time.Millisecond)
+	tt.Frame()
 }
 
 func checkClean(t *testing.T, tt *ui.Tester) {
@@ -206,7 +236,7 @@ func TestViewWindowsAutoWrite(t *testing.T) {
 	}
 	tt.Type(isoPath)
 	waitFor(t, tt, "windows detection + auto-selected Windows mode", func() bool {
-		return tt.HasText("Windows installation media") && tt.HasText("Auto-selected: Windows")
+		return tt.HasText("Windows installation media") && tt.HasText("Automatic: Windows mode")
 	})
 	if a.modeIdx.Peek() != 1 {
 		t.Errorf("modeIdx=%d want Windows (1) auto-selected", a.modeIdx.Peek())
@@ -239,7 +269,7 @@ func TestViewWindowsAutoWrite(t *testing.T) {
 	if !tt.HasText("100%") {
 		t.Errorf("progress percentage not shown after completion; texts=%q", tt.Texts())
 	}
-	if !strings.Contains(summary, "Mode:   windows") {
+	if !strings.Contains(summary, "Mode:   Windows (partitioned)") {
 		t.Errorf("auto mode did not resolve to windows; summary:\n%s", summary)
 	}
 	if !strings.Contains(summary, "Format: ESP FAT32 + data exFAT") {
@@ -281,7 +311,7 @@ func TestViewDDWrite(t *testing.T) {
 	// This synthetic image has no El Torito boot entry, so the DD warning
 	// must be the strong form, and DD must be auto-selected.
 	waitFor(t, tt, "image inspected + DD warning + auto DD", func() bool {
-		return tt.HasText("ISO9660") && tt.HasText("may not boot from USB at all") && tt.HasText("Auto-selected: DD")
+		return tt.HasText("ISO9660") && tt.HasText("may not boot from USB at all") && tt.HasText("Automatic: DD mode")
 	})
 	if a.modeIdx.Peek() != 0 || !a.modeIsAuto.Peek() {
 		t.Errorf("modeIdx=%d modeIsAuto=%v want DD auto-selected", a.modeIdx.Peek(), a.modeIsAuto.Peek())
@@ -292,13 +322,14 @@ func TestViewDDWrite(t *testing.T) {
 	if a.espSize.Peek() != "" {
 		t.Errorf("ESP size default=%q want empty for DD image", a.espSize.Peek())
 	}
-	if !tt.HasText("Warning") {
-		t.Errorf("warning heading missing; texts=%q", tt.Texts())
+	if !tt.HasText("This image may not boot from USB at all") {
+		t.Errorf("plain warning lead missing; texts=%q", tt.Texts())
 	}
 
 	waitFor(t, tt, "device auto-selected", func() bool { return a.devicePath.Peek() == devicePath })
 
-	if err := tt.Click("DD"); err != nil {
+	tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 240)
+	if err := tt.Click("DD (raw copy)"); err != nil {
 		t.Fatalf("choose DD segment: %v (texts=%q)", err, tt.Texts())
 	}
 	if err := tt.Click("Write…"); err != nil {
@@ -354,16 +385,17 @@ func TestViewManualModeOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Type(isoPath)
-	waitFor(t, tt, "auto-selected DD", func() bool { return tt.HasText("Auto-selected: DD") })
+	waitFor(t, tt, "auto-selected DD", func() bool { return tt.HasText("Automatic: DD mode") })
 
 	// Manually choosing Windows overrides the auto-selection and switches
 	// the warning to the Windows-mode-on-non-Windows text.
-	if err := tt.Click("Windows"); err != nil {
+	tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 240)
+	if err := tt.Click("Windows (partitioned)"); err != nil {
 		t.Fatalf("choose Windows segment: %v (texts=%q)", err, tt.Texts())
 	}
 	waitFor(t, tt, "manual Windows mode + warning", func() bool {
 		return a.modeIdx.Peek() == 1 && !a.modeIsAuto.Peek() &&
-			tt.HasText("Selected manually") && tt.HasText("not detected as one")
+			tt.HasText("selected manually") && tt.HasText("not detected as one")
 	})
 	checkClean(t, tt)
 }
@@ -375,7 +407,7 @@ func TestDeviceListAutoUpdates(t *testing.T) {
 
 	a := newApp()
 	a.listDevices = func() ([]notwoe.DeviceInfo, error) { return devs, nil }
-	a.confirm = func(string) bool { return true }
+	a.confirm = func(string, string) bool { return true }
 	a.pickImage = func() (string, error) { return "", nil }
 	tt := ui.NewTester(a.view, 760, 720)
 
@@ -442,7 +474,7 @@ func TestViewSmallWindowResponsive(t *testing.T) {
 	waitFor(t, tt, "warning at small size", func() bool {
 		return tt.HasText("may not boot from USB at all")
 	})
-	for _, want := range []string{"Write…", "DD", "Windows", "Warning"} {
+	for _, want := range []string{"Write…", "DD (raw copy)", "Windows (partitioned)", "This image may not boot from USB at all"} {
 		if !tt.HasText(want) {
 			t.Errorf("small window missing %q; texts=%q", want, tt.Texts())
 		}
@@ -450,7 +482,7 @@ func TestViewSmallWindowResponsive(t *testing.T) {
 	checkClean(t, tt)
 }
 
-func TestViewImagePathBasenameReveal(t *testing.T) {
+func TestViewImagePathShowsFullPath(t *testing.T) {
 	isoPath := windowsTestISO(t)
 	devicePath := makeSparseFile(t, 16<<20)
 	a := newTestApp(devicePath, 16<<20, nil)
@@ -460,26 +492,18 @@ func TestViewImagePathBasenameReveal(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Type(isoPath)
-	waitFor(t, tt, "image inspected, basename shown", func() bool {
-		return tt.HasText("Windows installation media") && a.imageDisplay.Peek() == filepath.Base(isoPath)
+	// The box holds (and shows) the full path: no basename-only display
+	// that would leave two same-named images indistinguishable.
+	waitFor(t, tt, "image inspected, full path shown", func() bool {
+		if !tt.HasText("Windows installation media") {
+			return false
+		}
+		info, ok := tt.AccessByRole(ui.RoleTextField, "Image")
+		return ok && info.Value == isoPath
 	})
-	// The full path is still the underlying value.
 	if a.imagePath.Peek() != isoPath {
 		t.Fatalf("imagePath=%q want full %q", a.imagePath.Peek(), isoPath)
 	}
-
-	// Alt+hover reveals the full path in the box.
-	tt.HoldModifiers(ui.Alt)
-	tt.Hover("Image")
-	waitFor(t, tt, "full path shown on Alt+hover", func() bool {
-		return a.imageDisplay.Peek() == isoPath
-	})
-
-	// Releasing Alt collapses back to the basename.
-	tt.HoldModifiers(0)
-	waitFor(t, tt, "basename again after Alt released", func() bool {
-		return a.imageDisplay.Peek() == filepath.Base(isoPath)
-	})
 	checkClean(t, tt)
 }
 
@@ -494,11 +518,13 @@ func TestViewFAT32DataSelection(t *testing.T) {
 	}
 	tt.Type(isoPath)
 	waitFor(t, tt, "auto-selected Windows mode", func() bool {
-		return tt.HasText("Auto-selected: Windows")
+		return tt.HasText("Automatic: Windows mode")
 	})
 	if a.dataFormatIdx.Peek() != 0 {
 		t.Fatalf("dataFormatIdx=%d want exFAT default (0)", a.dataFormatIdx.Peek())
 	}
+	openAdvanced(t, tt)
+	tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 150)
 	if err := tt.Click("FAT32"); err != nil {
 		t.Fatalf("choose FAT32 data format: %v (texts=%q)", err, tt.Texts())
 	}
@@ -604,7 +630,7 @@ func TestViewWrongPasswordReopensDialog(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Type(isoPath)
-	waitFor(t, tt, "windows auto-selected", func() bool { return tt.HasText("Auto-selected: Windows") })
+	waitFor(t, tt, "windows auto-selected", func() bool { return tt.HasText("Automatic: Windows mode") })
 	waitFor(t, tt, "device auto-selected", func() bool { return a.devicePath.Peek() == devicePath })
 	if err := tt.Click("Write\u2026"); err != nil {
 		t.Fatalf("click write: %v (texts=%q)", err, tt.Texts())
@@ -676,7 +702,7 @@ func TestViewAuthCancelAndEscape(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Type(isoPath)
-	waitFor(t, tt, "windows auto-selected", func() bool { return tt.HasText("Auto-selected: Windows") })
+	waitFor(t, tt, "windows auto-selected", func() bool { return tt.HasText("Automatic: Windows mode") })
 	waitFor(t, tt, "device auto-selected", func() bool { return a.devicePath.Peek() == devicePath })
 	if err := tt.Click("Write\u2026"); err != nil {
 		t.Fatalf("click write: %v (texts=%q)", err, tt.Texts())
@@ -688,7 +714,7 @@ func TestViewAuthCancelAndEscape(t *testing.T) {
 		t.Fatalf("click cancel: %v (texts=%q)", err, tt.Texts())
 	}
 	waitFor(t, tt, "cancelled via button", func() bool {
-		return !a.writing.Peek() && a.statusKind.Peek() == 1 && strings.Contains(a.status.Peek(), "Cancelled")
+		return !a.writing.Peek() && a.statusKind.Peek() == 0 && strings.Contains(a.status.Peek(), "Cancelled — nothing was written")
 	})
 	if calls.Load() != 0 {
 		t.Errorf("elevated writer called %d times after Cancel, want 0", calls.Load())
@@ -701,7 +727,7 @@ func TestViewAuthCancelAndEscape(t *testing.T) {
 	waitFor(t, tt, "password dialog reopened", func() bool { return a.authOpen.Peek() })
 	tt.Key(0, ui.KeyEscape)
 	waitFor(t, tt, "cancelled via Escape", func() bool {
-		return !a.authOpen.Peek() && !a.writing.Peek() && a.statusKind.Peek() == 1
+		return !a.authOpen.Peek() && !a.writing.Peek() && a.statusKind.Peek() == 0 && strings.Contains(a.status.Peek(), "nothing was written")
 	})
 	if calls.Load() != 0 {
 		t.Errorf("elevated writer called %d times after Escape, want 0", calls.Load())
@@ -729,7 +755,7 @@ func TestViewElevatedGenericErrorNoReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Type(isoPath)
-	waitFor(t, tt, "windows auto-selected", func() bool { return tt.HasText("Auto-selected: Windows") })
+	waitFor(t, tt, "windows auto-selected", func() bool { return tt.HasText("Automatic: Windows mode") })
 	waitFor(t, tt, "device auto-selected", func() bool { return a.devicePath.Peek() == devicePath })
 	if err := tt.Click("Write\u2026"); err != nil {
 		t.Fatalf("click write: %v (texts=%q)", err, tt.Texts())
@@ -834,8 +860,10 @@ func TestViewInvalidESPSizeShowsError(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Type(isoPath)
-	waitFor(t, tt, "windows auto-selected", func() bool { return tt.HasText("Auto-selected: Windows") })
+	waitFor(t, tt, "windows auto-selected", func() bool { return tt.HasText("Automatic: Windows mode") })
 	waitFor(t, tt, "device auto-selected", func() bool { return a.devicePath.Peek() == devicePath })
+	openAdvanced(t, tt)
+	tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 260)
 	if err := tt.Click("ESP size"); err != nil {
 		t.Fatalf("focus ESP size: %v (texts=%q)", err, tt.Texts())
 	}
@@ -844,7 +872,7 @@ func TestViewInvalidESPSizeShowsError(t *testing.T) {
 		t.Fatalf("click write: %v (texts=%q)", err, tt.Texts())
 	}
 	waitFor(t, tt, "invalid ESP size error", func() bool {
-		return a.statusKind.Peek() == 1 && strings.Contains(a.status.Peek(), "invalid ESP size")
+		return a.espSizeErr.Peek() != "" && strings.Contains(a.espSizeErr.Peek(), "Invalid ESP size")
 	})
 	checkClean(t, tt)
 }
@@ -868,7 +896,7 @@ func TestViewDeviceTooSmallShowsError(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Type(isoPath)
-	waitFor(t, tt, "windows auto-selected", func() bool { return tt.HasText("Auto-selected: Windows") })
+	waitFor(t, tt, "windows auto-selected", func() bool { return tt.HasText("Automatic: Windows mode") })
 	waitFor(t, tt, "device auto-selected", func() bool { return a.devicePath.Peek() == devicePath })
 	if err := tt.Click("Write…"); err != nil {
 		t.Fatalf("click write: %v (texts=%q)", err, tt.Texts())
@@ -896,15 +924,19 @@ func TestViewAutoSelectsFirstRemovableDevice(t *testing.T) {
 	a.listDevices = func() ([]notwoe.DeviceInfo, error) {
 		return []notwoe.DeviceInfo{internal, usb1, usb2}, nil
 	}
-	a.confirm = func(string) bool { return true }
+	a.confirm = func(string, string) bool { return true }
 	a.pickImage = func() (string, error) { return "", nil }
 	tt := ui.NewTester(a.view, 760, 720)
 
 	// First removable device is auto-selected without any interaction;
-	// the internal disk is filtered out entirely.
+	// the internal disk is filtered out entirely. The auto-selection is
+	// announced in the status line, never silent.
 	waitFor(t, tt, "first removable auto-selected", func() bool {
 		return a.devicePath.Peek() == usb1.Path && a.deviceChoice.Peek() == deviceLabel(usb1)
 	})
+	if !strings.Contains(a.status.Peek(), "Auto-selected device:") || !strings.Contains(a.status.Peek(), usb1.Path) {
+		t.Errorf("auto-selection not announced; status=%q", a.status.Peek())
+	}
 	if tt.HasText("Select device here") {
 		t.Errorf("placeholder shown despite available devices; texts=%q", tt.Texts())
 	}
@@ -916,7 +948,7 @@ func TestViewNoDevicesPlaceholderAndManualPath(t *testing.T) {
 	a.listDevices = func() ([]notwoe.DeviceInfo, error) {
 		return []notwoe.DeviceInfo{{Path: "/dev/sda", Size: 512 << 30, Removable: false, Model: "InternalSSD"}}, nil
 	}
-	a.confirm = func(string) bool { return true }
+	a.confirm = func(string, string) bool { return true }
 	a.pickImage = func() (string, error) { return "", nil }
 	tt := ui.NewTester(a.view, 760, 720)
 
@@ -935,5 +967,1065 @@ func TestViewNoDevicesPlaceholderAndManualPath(t *testing.T) {
 	}
 	tt.Type(manual)
 	waitFor(t, tt, "manual path typed", func() bool { return a.devicePath.Peek() == manual })
+	checkClean(t, tt)
+}
+
+func TestViewInvalidClusterSizeShowsError(t *testing.T) {
+	isoPath := windowsTestISO(t)
+	devicePath := makeSparseFile(t, 512<<20)
+	a := newTestApp(devicePath, 512<<20, nil)
+	tt := ui.NewTester(a.view, 760, 720)
+
+	if err := tt.Click("Image"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(isoPath)
+	waitFor(t, tt, "windows auto-selected", func() bool { return tt.HasText("Automatic: Windows mode") })
+	waitFor(t, tt, "device auto-selected", func() bool { return a.devicePath.Peek() == devicePath })
+	openAdvanced(t, tt)
+	tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 360)
+	if err := tt.Click("ESP cluster size"); err != nil {
+		t.Fatalf("focus ESP cluster size: %v (texts=%q)", err, tt.Texts())
+	}
+	tt.Type("1000")
+	if err := tt.Click("Write…"); err != nil {
+		t.Fatalf("click write: %v (texts=%q)", err, tt.Texts())
+	}
+	// "1000" parses as a size, so this is a backend layout refusal,
+	// which surfaces in the status line (field errors are for values
+	// that do not parse at all).
+	waitFor(t, tt, "invalid cluster size error", func() bool {
+		return a.statusKind.Peek() == 1 && strings.Contains(a.status.Peek(), "cluster")
+	})
+	checkClean(t, tt)
+}
+
+func TestViewUpdateAvailable(t *testing.T) {
+	oldVersion := notwoe.Version
+	notwoe.Version = "v0.1.0"
+	t.Cleanup(func() { notwoe.Version = oldVersion })
+
+	nextTag := "v9.9.9"
+	a := newTestApp(makeSparseFile(t, 16<<20), 16<<20, nil)
+	a.checkUpdate = func(ctx context.Context) (notwoe.ReleaseInfo, error) {
+		return notwoe.ReleaseInfo{TagName: nextTag, HTMLURL: "https://example.invalid/releases/" + nextTag}, nil
+	}
+	tt := ui.NewTester(a.view, 760, 720)
+
+	waitFor(t, tt, "update available shown", func() bool {
+		return tt.HasText("Update available: v9.9.9")
+	})
+	// An available update links to its release page instead of sitting
+	// as inert text.
+	if !tt.HasText("Open release page") {
+		t.Errorf("no release-page affordance for available update; texts=%q", tt.Texts())
+	}
+	if a.updateURL.Peek() == "" {
+		t.Errorf("update URL not recorded for the release page button")
+	}
+
+	// Re-checking after the stubbed latest becomes the current version
+	// flips the header to up-to-date.
+	nextTag = "v0.1.0"
+	if err := tt.Click("Check for updates"); err != nil {
+		t.Fatalf("click check for updates: %v (texts=%q)", err, tt.Texts())
+	}
+	waitFor(t, tt, "up to date after re-check", func() bool {
+		return tt.HasText("Up to date (v0.1.0)")
+	})
+	checkClean(t, tt)
+}
+
+func TestViewRepairBootloader(t *testing.T) {
+	isoPath := windowsTestISO(t)
+	devicePath := makeSparseFile(t, 512<<20)
+
+	// Pre-write a Windows layout with the backend, then corrupt the ESP.
+	srcW, err := notwoe.OpenSource(isoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	devW, err := notwoe.OpenBlockDevice(devicePath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := notwoe.WriteWindowsImage(srcW, devW, notwoe.WindowsOptions{PartitionStyle: "gpt"}); err != nil {
+		t.Fatal(err)
+	}
+	srcW.Close()
+	devW.Close()
+	f, err := os.OpenFile(devicePath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(make([]byte, 512), 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	var summary string
+	a := newTestApp(devicePath, 512<<20, &summary)
+	tt := ui.NewTester(a.view, 760, 720)
+	if err := tt.Click("Image"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(isoPath)
+	waitFor(t, tt, "windows auto-selected + device auto-selected", func() bool {
+		return tt.HasText("Automatic: Windows mode") && a.devicePath.Peek() == devicePath
+	})
+	if err := tt.Click("Repair bootloader"); err != nil {
+		t.Fatalf("click repair: %v (texts=%q)", err, tt.Texts())
+	}
+	waitFor(t, tt, "bootloader repaired", func() bool {
+		return !a.writing.Peek() && a.statusKind.Peek() == 2 && tt.HasText("Bootloader repaired")
+	})
+	if !strings.Contains(summary, "EFI SYSTEM PARTITION") || !strings.Contains(summary, "untouched") {
+		t.Errorf("repair summary does not scope the rewrite:\n%s", summary)
+	}
+	raw, err := os.ReadFile(devicePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw[(1<<20)+510] != 0x55 || raw[(1<<20)+511] != 0xAA {
+		t.Errorf("ESP boot sector signature not restored after GUI repair")
+	}
+	checkClean(t, tt)
+}
+
+func TestRunWriteHelperRepairDirect(t *testing.T) {
+	isoPath := windowsTestISO(t)
+	devicePath := makeSparseFile(t, 512<<20)
+	srcW, err := notwoe.OpenSource(isoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	devW, err := notwoe.OpenBlockDevice(devicePath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := notwoe.WriteWindowsImage(srcW, devW, notwoe.WindowsOptions{PartitionStyle: "gpt"}); err != nil {
+		t.Fatal(err)
+	}
+	srcW.Close()
+	devW.Close()
+	f, err := os.OpenFile(devicePath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(make([]byte, 512), 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	reqPath := filepath.Join(t.TempDir(), "req.json")
+	progPath := filepath.Join(t.TempDir(), "prog.jsonl")
+	data, err := json.Marshal(fromRequest(writeRequest{
+		imagePath: isoPath, devicePath: devicePath, mode: "windows",
+		partitionStyle: "gpt", verify: true, action: "repair",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(reqPath, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := runWriteHelper(reqPath, progPath); code != 0 {
+		t.Fatalf("runWriteHelper(repair) exit=%d", code)
+	}
+	raw, err := os.ReadFile(progPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "Bootloader repaired") {
+		t.Errorf("progress file missing repair result:\n%s", raw)
+	}
+	devRaw, err := os.ReadFile(devicePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if devRaw[(1<<20)+510] != 0x55 || devRaw[(1<<20)+511] != 0xAA {
+		t.Errorf("ESP boot sector signature not restored by helper repair")
+	}
+}
+
+func TestViewSingleFAT32Write(t *testing.T) {
+	isoPath := windowsTestISO(t)
+	devicePath := makeSparseFile(t, 1<<30)
+	var summary string
+	a := newTestApp(devicePath, 1<<30, &summary)
+	tt := ui.NewTester(a.view, 760, 720)
+	if err := tt.Click("Image"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(isoPath)
+	waitFor(t, tt, "windows auto-selected", func() bool {
+		return tt.HasText("Automatic: Windows mode") && a.devicePath.Peek() == devicePath
+	})
+	openAdvanced(t, tt)
+	tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 150)
+	if err := tt.Click("Single FAT32"); err != nil {
+		t.Fatalf("click Single FAT32: %v (texts=%q)", err, tt.Texts())
+	}
+	if a.dataFormatIdx.Peek() != 2 {
+		t.Fatalf("dataFormatIdx=%d want 2 (Single FAT32)", a.dataFormatIdx.Peek())
+	}
+	if err := tt.Click("Write…"); err != nil {
+		t.Fatalf("click write: %v (texts=%q)", err, tt.Texts())
+	}
+	waitFor(t, tt, "single-fat32 write completion", func() bool {
+		return !a.writing.Peek() && a.statusKind.Peek() == 2
+	})
+	if !strings.Contains(summary, "Format: single FAT32 partition") {
+		t.Errorf("summary does not show single-FAT32 format:\n%s", summary)
+	}
+	raw, err := os.ReadFile(devicePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) < 1024 || string(raw[512:520]) != "EFI PART" {
+		t.Fatalf("device does not start with a GPT header")
+	}
+	// Exactly one partition, of ESP type.
+	f, err := os.Open(devicePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	parts, _, err := notwoe.ReadGPT(f, uint64(1<<30)/512)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parts) != 1 {
+		t.Errorf("GPT partitions=%d want 1", len(parts))
+	}
+	checkClean(t, tt)
+}
+
+func TestViewLegacyBIOSWrite(t *testing.T) {
+	isoPath := windowsTestISO(t)
+	devicePath := makeSparseFile(t, 1<<30)
+	var summary string
+	a := newTestApp(devicePath, 1<<30, &summary)
+	tt := ui.NewTester(a.view, 760, 720)
+	if err := tt.Click("Image"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(isoPath)
+	waitFor(t, tt, "windows auto-selected", func() bool {
+		return tt.HasText("Automatic: Windows mode") && a.devicePath.Peek() == devicePath
+	})
+	openAdvanced(t, tt)
+	tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 60)
+	if err := tt.Click("Legacy BIOS"); err != nil {
+		t.Fatalf("click Legacy BIOS: %v (texts=%q)", err, tt.Texts())
+	}
+	if a.bootIdx.Peek() != 1 || a.partStyleIdx.Peek() != 1 {
+		t.Fatalf("bootIdx=%d partStyleIdx=%d want legacy+MBR (1,1)", a.bootIdx.Peek(), a.partStyleIdx.Peek())
+	}
+	if err := tt.Click("Write…"); err != nil {
+		t.Fatalf("click write: %v (texts=%q)", err, tt.Texts())
+	}
+	waitFor(t, tt, "legacy write completion", func() bool {
+		return !a.writing.Peek() && a.statusKind.Peek() == 2
+	})
+	if !strings.Contains(summary, "legacy BIOS") {
+		t.Errorf("summary does not mention legacy boot:\n%s", summary)
+	}
+	raw, err := os.ReadFile(devicePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// MBR: partition 1 type 0x0C (FAT32), bootable, signature present, and
+	// the first boot-code byte is CLI (0xFA) as assembled.
+	if raw[0x1BE+4] != 0x0C || raw[0x1BE] != 0x80 {
+		t.Errorf("MBR p1 type=0x%02x bootflag=0x%02x want 0x0c/0x80", raw[0x1BE+4], raw[0x1BE])
+	}
+	if raw[510] != 0x55 || raw[511] != 0xAA || raw[0] != 0xFA {
+		t.Errorf("MBR signature/bootcode bytes wrong: sig=%02x%02x first=%02x", raw[510], raw[511], raw[0])
+	}
+	// ESP VBR boot code present at partition-1 offset + 90.
+	if raw[(1<<20)+90] != 0xFA {
+		t.Errorf("VBR boot code missing at ESP+90 (byte=%02x)", raw[(1<<20)+90])
+	}
+	checkClean(t, tt)
+}
+
+func TestViewUpdateCheckFailedRetry(t *testing.T) {
+	oldVersion := notwoe.Version
+	notwoe.Version = "v0.1.0"
+	t.Cleanup(func() { notwoe.Version = oldVersion })
+
+	failing := true
+	a := newTestApp(makeSparseFile(t, 16<<20), 16<<20, nil)
+	a.checkUpdate = func(ctx context.Context) (notwoe.ReleaseInfo, error) {
+		if failing {
+			return notwoe.ReleaseInfo{}, fmt.Errorf("network unreachable (stub)")
+		}
+		return notwoe.ReleaseInfo{TagName: "v0.1.0"}, nil
+	}
+	tt := ui.NewTester(a.view, 760, 720)
+
+	waitFor(t, tt, "update check failed shown", func() bool {
+		return tt.HasText("Update check failed")
+	})
+	// The failed state offers its own Retry right where the failure is.
+	if !tt.HasText("Retry") {
+		t.Fatalf("update failure shows no Retry button; texts=%q", tt.Texts())
+	}
+
+	failing = false
+	if err := tt.Click("Retry"); err != nil {
+		t.Fatalf("click retry: %v (texts=%q)", err, tt.Texts())
+	}
+	waitFor(t, tt, "up to date after re-check", func() bool {
+		return tt.HasText("Up to date (v0.1.0)")
+	})
+	checkClean(t, tt)
+}
+
+func TestViewModeControlsAccessible(t *testing.T) {
+	isoPath := windowsTestISO(t)
+	devicePath := makeSparseFile(t, 1<<30)
+	a := newTestApp(devicePath, 1<<30, nil)
+	tt := ui.NewTester(a.view, 760, 720)
+	if err := tt.Click("Image"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(isoPath)
+	waitFor(t, tt, "windows auto-selected + device auto-selected", func() bool {
+		return tt.HasText("Automatic: Windows mode") && a.devicePath.Peek() == devicePath
+	})
+
+	// The Windows options live in the (closed-by-default) spoiler.
+	openAdvanced(t, tt)
+
+	// Every radio group in the MODE section has an accessible name.
+	for _, group := range []string{"Write mode", "Partition style", "Boot mode", "Data format"} {
+		if _, ok := tt.AccessByRole(ui.RoleRadioGroup, group); !ok {
+			t.Errorf("radio group %q not found in accessibility tree", group)
+		}
+	}
+	// Segment choices carry descriptive names.
+	for _, seg := range []string{"DD (raw copy)", "Windows (partitioned)", "GPT", "MBR", "UEFI", "Legacy BIOS", "exFAT", "FAT32", "Single FAT32"} {
+		if _, ok := tt.AccessNamed(seg); !ok {
+			t.Errorf("segment %q not found in accessibility tree", seg)
+		}
+	}
+	// The write-mode group explains the automatic selection.
+	if info, ok := tt.AccessByRole(ui.RoleRadioGroup, "Write mode"); ok {
+		if !strings.Contains(info.Description, "byte-for-byte") {
+			t.Errorf("write mode description=%q, want byte-for-byte explanation", info.Description)
+		}
+	}
+	// Inputs: names come from their visible labels; descriptions spell out
+	// what the ISO-derived label and every "auto" default mean.
+	fields := map[string]string{
+		"Volume label":      "ISO's volume ID",
+		"ESP size":          "automatic recommendation",
+		"Device size":       "disk-image file",
+		"ESP cluster size":  "automatic recommended",
+		"Data cluster size": "automatic recommended",
+	}
+	for name, wantDesc := range fields {
+		info, ok := tt.AccessByRole(ui.RoleTextField, name)
+		if !ok {
+			t.Errorf("text field %q not found in accessibility tree", name)
+			continue
+		}
+		if !strings.Contains(info.Description, wantDesc) {
+			t.Errorf("field %q description=%q, want substring %q", name, info.Description, wantDesc)
+		}
+	}
+	// The flash-check checkbox is named and explains fake-capacity detection.
+	if info, ok := tt.AccessByRole(ui.RoleCheckBox, "Bad-block / flash integrity check before writing (slow)"); !ok {
+		t.Errorf("flash check checkbox not found in accessibility tree")
+	} else if !strings.Contains(info.Description, "fake-capacity") {
+		t.Errorf("flash check description=%q", info.Description)
+	}
+	// Headings and action buttons are named.
+	if info, ok := tt.AccessByRole(ui.RoleHeading, "MODE"); !ok {
+		t.Errorf("MODE heading not found (info=%+v)", info)
+	}
+	for _, btn := range []string{"Browse…", "Refresh", "Check flash only", "Repair bootloader", "Write…"} {
+		if _, ok := tt.AccessByRole(ui.RoleButton, btn); !ok {
+			t.Errorf("button %q not found/named in accessibility tree", btn)
+		}
+	}
+	// The footer re-check is a slim link, not a full button.
+	if _, ok := tt.AccessByRole(ui.RoleLink, "Check for updates"); !ok {
+		t.Errorf("check-for-updates link not found in accessibility tree")
+	}
+	// No button, text field, checkbox or radio group is unnamed.
+	for _, n := range tt.AccessAll() {
+		switch n.Role {
+		case ui.RoleButton, ui.RoleTextField, ui.RoleCheckBox, ui.RoleRadioGroup:
+			if n.Name == "" {
+				t.Errorf("unnamed %v element (bounds=%v placeholder=%q)", n.Role, n.Bounds, n.Placeholder)
+			}
+		}
+	}
+	checkClean(t, tt)
+}
+
+func TestViewCheckFlashStandalone(t *testing.T) {
+	devicePath := makeSparseFile(t, 16<<20)
+	var summary string
+	a := newTestApp(devicePath, 16<<20, &summary)
+	tt := ui.NewTester(a.view, 760, 720)
+	waitFor(t, tt, "device auto-selected", func() bool { return a.devicePath.Peek() == devicePath })
+
+	if err := tt.Click("Check flash only"); err != nil {
+		t.Fatalf("click check flash only: %v (texts=%q)", err, tt.Texts())
+	}
+	waitFor(t, tt, "flash check completion", func() bool {
+		return !a.writing.Peek() && a.statusKind.Peek() == 2
+	})
+	if !tt.HasText("Flash integrity check OK") {
+		t.Fatalf("expected OK status, texts=%q status=%q", tt.Texts(), a.status.Peek())
+	}
+	if !strings.Contains(summary, "FLASH INTEGRITY CHECK WILL OVERWRITE") {
+		t.Errorf("check summary lacks destructive warning:\n%s", summary)
+	}
+	// The device was actually patterned (first bytes are not the old zeros).
+	raw, err := os.ReadFile(devicePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allZero := true
+	for _, b := range raw[:4096] {
+		if b != 0 {
+			allZero = false
+			break
+		}
+	}
+	if allZero {
+		t.Errorf("device still all zeros after flash check")
+	}
+	checkClean(t, tt)
+}
+
+func TestViewWriteWithFlashCheckCheckbox(t *testing.T) {
+	isoPath := windowsTestISO(t)
+	devicePath := makeSparseFile(t, 512<<20)
+	var summary string
+	a := newTestApp(devicePath, 512<<20, &summary)
+	tt := ui.NewTester(a.view, 760, 720)
+	if err := tt.Click("Image"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(isoPath)
+	waitFor(t, tt, "windows auto-selected + device auto-selected", func() bool {
+		return tt.HasText("Automatic: Windows mode") && a.devicePath.Peek() == devicePath
+	})
+	openAdvanced(t, tt)
+	tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 660)
+	if err := tt.Click("Bad-block / flash integrity check before writing (slow)"); err != nil {
+		t.Fatalf("click flash checkbox: %v (texts=%q)", err, tt.Texts())
+	}
+	if !a.checkFlash.Peek() {
+		t.Fatalf("checkFlash signal not set by checkbox click")
+	}
+	if err := tt.Click("Write…"); err != nil {
+		t.Fatalf("click write: %v (texts=%q)", err, tt.Texts())
+	}
+	waitFor(t, tt, "write with flash check completion", func() bool {
+		return !a.writing.Peek() && a.statusKind.Peek() == 2
+	})
+	if !strings.Contains(summary, "Flash check:") {
+		t.Errorf("summary does not mention flash check:\n%s", summary)
+	}
+	if !strings.Contains(a.status.Peek(), "Flash integrity: OK") {
+		t.Errorf("status=%q, want flash integrity result", a.status.Peek())
+	}
+	raw, err := os.ReadFile(devicePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) < 1024 || string(raw[512:520]) != "EFI PART" {
+		t.Errorf("device does not start with a GPT header after checked write")
+	}
+	checkClean(t, tt)
+}
+
+func TestRunWriteHelperCheckDirect(t *testing.T) {
+	devicePath := makeSparseFile(t, 16<<20)
+	reqPath := filepath.Join(t.TempDir(), "req.json")
+	progPath := filepath.Join(t.TempDir(), "prog.jsonl")
+	data, err := json.Marshal(fromRequest(writeRequest{
+		devicePath: devicePath, checkIntegrity: true, integrityPasses: 1, action: "check",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(reqPath, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := runWriteHelper(reqPath, progPath); code != 0 {
+		t.Fatalf("runWriteHelper(check) exit=%d", code)
+	}
+	raw, err := os.ReadFile(progPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "Flash integrity check OK") {
+		t.Errorf("progress file missing check result:\n%s", raw)
+	}
+}
+
+// The helper-side half of write cancellation: a cancel file next to the
+// progress file stops a helper DD write with ErrCancelled.
+func TestRunWriteHelperCancelled(t *testing.T) {
+	img := testimage.Build([]testimage.File{
+		{Path: "HELLO.TXT", Data: fillPattern(100_000, 0x44)},
+		{Path: "BIG.BIN", Data: fillPattern(8<<20, 0x45)},
+	}, "CANCELVOL", true, false)
+	isoPath := filepath.Join(t.TempDir(), "cancel.iso")
+	if err := os.WriteFile(isoPath, img, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	devicePath := makeSparseFile(t, 16<<20)
+	reqPath := filepath.Join(t.TempDir(), "req.json")
+	progPath := filepath.Join(t.TempDir(), "prog.jsonl")
+	data, err := json.Marshal(fromRequest(writeRequest{
+		imagePath: isoPath, devicePath: devicePath, mode: "dd", verify: true,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(reqPath, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Cancel before the helper starts copying; its first chunk check
+	// must stop the write.
+	if err := os.WriteFile(progPath+".cancel", []byte("cancel\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := runWriteHelper(reqPath, progPath); code != 1 {
+		t.Fatalf("runWriteHelper(cancelled) exit=%d want 1", code)
+	}
+	raw, err := os.ReadFile(progPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "cancelled") {
+		t.Errorf("progress file does not report the cancellation:\n%s", raw)
+	}
+}
+
+func TestViewCancelWriteElevated(t *testing.T) {
+	if !permDeniedInit(t) {
+		t.Skip("file permissions not enforced for this user/platform")
+	}
+	isoPath := windowsTestISO(t)
+	devicePath := makeSparseFile(t, 512<<20)
+	if err := os.Chmod(devicePath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(devicePath, 0o644) })
+	if !permDenied(devicePath) {
+		t.Skip("file permissions not enforced for this user/platform")
+	}
+
+	a := newTestApp(devicePath, 512<<20, nil)
+	a.runElevated = func(req writeRequest, password string, onProgress func(frac float64, phase string)) (string, error) {
+		// Block until the user cancels, like a long elevated write.
+		deadline := time.Now().Add(30 * time.Second)
+		for time.Now().Before(deadline) {
+			if a.cancelOp.Load() {
+				return "", fmt.Errorf("writing ESP partition: %w", notwoe.ErrCancelled)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		return "", fmt.Errorf("stub elevated writer was never cancelled")
+	}
+	tt := ui.NewTester(a.view, 760, 720)
+	if err := tt.Click("Image"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(isoPath)
+	waitFor(t, tt, "windows auto-selected", func() bool { return tt.HasText("Automatic: Windows mode") })
+	waitFor(t, tt, "device auto-selected", func() bool { return a.devicePath.Peek() == devicePath })
+	if err := tt.Click("Write\u2026"); err != nil {
+		t.Fatalf("click write: %v (texts=%q)", err, tt.Texts())
+	}
+	waitFor(t, tt, "password dialog open", func() bool { return a.authOpen.Peek() })
+	if err := tt.Click("Administrator password"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("secret123")
+	if err := tt.Click("Authenticate & write"); err != nil {
+		t.Fatalf("click authenticate: %v (texts=%q)", err, tt.Texts())
+	}
+	waitFor(t, tt, "cancel button visible while writing", func() bool {
+		return a.writing.Peek() && tt.HasText("Cancel write")
+	})
+	if err := tt.Click("Cancel write"); err != nil {
+		t.Fatalf("click cancel write: %v (texts=%q)", err, tt.Texts())
+	}
+	waitFor(t, tt, "cancelled status", func() bool {
+		return !a.writing.Peek() && a.statusKind.Peek() == 1 && strings.Contains(a.status.Peek(), "partially written")
+	})
+	if a.authOpen.Peek() {
+		t.Errorf("password dialog reopened after cancellation")
+	}
+	checkClean(t, tt)
+}
+
+func TestViewManualModePreservedAcrossImages(t *testing.T) {
+	mkLinux := func(name string) string {
+		img := testimage.Build([]testimage.File{
+			{Path: "HELLO.TXT", Data: []byte("hello\n")},
+		}, "LINVOL", true, false)
+		p := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(p, img, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	first, second := mkLinux("one.iso"), mkLinux("two.iso")
+	devicePath := makeSparseFile(t, 16<<20)
+	a := newTestApp(devicePath, 16<<20, nil)
+	tt := ui.NewTester(a.view, 760, 720)
+
+	// Before any image is loaded the MODE section is disabled.
+	if info, ok := tt.AccessByRole(ui.RoleRadioGroup, "Write mode"); !ok {
+		t.Fatalf("write mode group not found")
+	} else if !info.Disabled {
+		t.Errorf("write mode should be disabled before an image is loaded")
+	}
+
+	if err := tt.Click("Image"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(first)
+	waitFor(t, tt, "auto-selected DD", func() bool { return tt.HasText("Automatic: DD mode") })
+
+	// Choose Windows manually, then load a different image: the manual
+	// choice must survive (with its warning), not silently reset.
+	tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 240)
+	if err := tt.Click("Windows (partitioned)"); err != nil {
+		t.Fatalf("choose Windows segment: %v (texts=%q)", err, tt.Texts())
+	}
+	waitFor(t, tt, "manual Windows mode", func() bool {
+		return a.modeIdx.Peek() == 1 && !a.modeIsAuto.Peek()
+	})
+	a.imagePath.Set(second)
+	waitFor(t, tt, "second image inspected, manual mode kept", func() bool {
+		return tt.HasText("selected manually") && tt.HasText("not detected as one") &&
+			a.modeIdx.Peek() == 1 && !a.modeIsAuto.Peek()
+	})
+	checkClean(t, tt)
+}
+
+func TestViewEditedSizesSurviveImageReload(t *testing.T) {
+	first := windowsTestISO(t)
+	second := windowsTestISO(t)
+	devicePath := makeSparseFile(t, 1<<30)
+	a := newTestApp(devicePath, 1<<30, nil)
+	tt := ui.NewTester(a.view, 760, 720)
+
+	if err := tt.Click("Image"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(first)
+	waitFor(t, tt, "windows auto-selected with size defaults", func() bool {
+		return tt.HasText("Automatic: Windows mode") && a.espSize.Peek() == "256MiB"
+	})
+
+	// Edit the ESP size, then load another image: the edit stands.
+	openAdvanced(t, tt)
+	tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 260)
+	if err := tt.Click("ESP size"); err != nil {
+		t.Fatalf("focus ESP size: %v (texts=%q)", err, tt.Texts())
+	}
+	tt.Type("512MiB")
+	edited := a.espSize.Peek()
+	if edited == "256MiB" || edited == "" {
+		t.Fatalf("ESP size edit did not register: %q", edited)
+	}
+	a.imagePath.Set(second)
+	waitFor(t, tt, "second image inspected", func() bool {
+		return tt.HasText("Windows installation media") && a.imagePath.Peek() == second
+	})
+	// Give the watch a frame to (wrongly) overwrite, then check.
+	tt.Frame()
+	if a.espSize.Peek() != edited {
+		t.Errorf("ESP size overwritten on reload: got %q want edited %q", a.espSize.Peek(), edited)
+	}
+	checkClean(t, tt)
+}
+
+func TestForceHintText(t *testing.T) {
+	cases := []struct {
+		name              string
+		modeIdx           int
+		isWindows, loaded bool
+		wantSubstr        string
+	}{
+		{"not loaded", 0, false, false, "mounted device"},
+		{"windows on non-windows", 1, false, true, "will not boot as Windows Setup"},
+		{"windows on windows", 1, true, true, "mounted device"},
+		{"dd", 0, false, true, "smaller than the image"},
+	}
+	for _, c := range cases {
+		if got := forceHintText(c.modeIdx, c.isWindows, c.loaded); !strings.Contains(got, c.wantSubstr) {
+			t.Errorf("%s: got %q want substring %q", c.name, got, c.wantSubstr)
+		}
+	}
+	// No image selected yet: the readiness line must say so.
+	if got := readinessText("", "", 0, false); !strings.Contains(got, "Step 1") {
+		t.Errorf("readinessText empty = %q", got)
+	}
+	if got := readinessText("/tmp/a.iso", "/dev/sdb", 1, true); !strings.Contains(got, "Ready: a.iso") || !strings.Contains(got, "Windows mode") {
+		t.Errorf("readinessText ready = %q", got)
+	}
+}
+
+func TestGuiVersion(t *testing.T) {
+	manifest := []byte(`{"name":"notwoe","version":"0.2.1"}`)
+	cases := []struct{ current, want string }{
+		{"dev", "v0.2.1"},    // GUI build: fall back to mygo.json
+		{"", "v0.2.1"},       // unset: same fallback
+		{"v9.9.9", "v9.9.9"}, // link-time stamp wins
+	}
+	for _, c := range cases {
+		if got := guiVersion(c.current, manifest); got != c.want {
+			t.Errorf("guiVersion(%q) = %q, want %q", c.current, got, c.want)
+		}
+	}
+	if got := guiVersion("dev", []byte("not json")); got != "dev" {
+		t.Errorf("broken manifest: guiVersion = %q, want dev", got)
+	}
+	// The embedded manifest carries the packaged version.
+	if got := guiVersion("dev", mygoJSON); !strings.HasPrefix(got, "v") || got == "v" {
+		t.Errorf("embedded manifest version = %q, want a v-prefixed version", got)
+	}
+}
+
+func TestUpdateButtonLabel(t *testing.T) {
+	if got := updateButtonLabel("https://example.invalid/r", true); got != "Download AppImage update" {
+		t.Errorf("AppImage label = %q", got)
+	}
+	if got := updateButtonLabel("https://example.invalid/r", false); got != "Open release page" {
+		t.Errorf("regular label = %q", got)
+	}
+	if got := updateButtonLabel("", true); got != "Open release page" {
+		t.Errorf("no-URL label = %q", got)
+	}
+}
+
+// The auto appearance itself is set in main's WhenReady (calling
+// Theme.SetSource needs the running app loop, so it cannot be
+// exercised here); this pins that the view renders under a simulated
+// dark desktop appearance.
+func TestViewDarkThemeRenders(t *testing.T) {
+	isoPath := windowsTestISO(t)
+	devicePath := makeSparseFile(t, 16<<20)
+	a := newTestApp(devicePath, 16<<20, nil)
+	tt := ui.NewTester(a.view, 760, 720)
+	tt.SetDark(true) // simulate a dark desktop appearance
+	tt.Frame()
+	if err := tt.Click("Image"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(isoPath)
+	waitFor(t, tt, "windows auto-selected in dark appearance", func() bool {
+		return tt.HasText("Automatic: Windows mode") && tt.HasText("Check for updates")
+	})
+	checkClean(t, tt)
+}
+
+func TestWindowsOptionsSummary(t *testing.T) {
+	cases := []struct {
+		name               string
+		part, boot, format int
+		esp                string
+		verify             bool
+		want               string
+	}{
+		{"defaults", 0, 0, 0, "", true, "Layout: GPT · UEFI boot · exFAT data · ESP auto · verify on"},
+		{"mbr legacy fat32", 1, 1, 1, "512MiB", false, "Layout: MBR · legacy BIOS boot · FAT32 data · ESP 512MiB · verify off"},
+		{"single has no ESP", 0, 0, 2, "512MiB", true, "Layout: GPT · UEFI boot · single FAT32 · verify on"},
+	}
+	for _, c := range cases {
+		if got := windowsOptionsSummary(c.part, c.boot, c.format, c.esp, c.verify); got != c.want {
+			t.Errorf("%s: got %q want %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestConfirmText(t *testing.T) {
+	cases := []struct{ kind, headline, verb string }{
+		{"write", "Wipe this device clean and write the image?", "Write"},
+		{"repair", "Rewrite only the EFI System Partition?", "Repair"},
+		{"check", "Overwrite the whole device with test patterns?", "Check flash"},
+		{"anything-else", "Wipe this device clean and write the image?", "Write"},
+	}
+	for _, c := range cases {
+		h, v := confirmText(c.kind)
+		if h != c.headline || v != c.verb {
+			t.Errorf("confirmText(%q) = (%q, %q), want (%q, %q)", c.kind, h, v, c.headline, c.verb)
+		}
+	}
+}
+
+func TestPartitionFracAndParseSizeOr(t *testing.T) {
+	if got := partitionFrac(256<<20, 1<<30); got != 0.25 {
+		t.Errorf("partitionFrac quarter = %v, want 0.25", got)
+	}
+	if got := partitionFrac(2<<30, 1<<30); got != 1 {
+		t.Errorf("partitionFrac oversize = %v, want 1", got)
+	}
+	if got := partitionFrac(0, 0); got != 0 {
+		t.Errorf("partitionFrac zero = %v, want 0", got)
+	}
+	if got := parseSizeOr("512MiB", 1); got != 512<<20 {
+		t.Errorf("parseSizeOr valid = %v", got)
+	}
+	if got := parseSizeOr("junk", 42); got != 42 {
+		t.Errorf("parseSizeOr invalid = %v, want fallback 42", got)
+	}
+	if got := parseSizeOr("", 42); got != 42 {
+		t.Errorf("parseSizeOr empty = %v, want fallback 42", got)
+	}
+}
+
+func TestWarningLeadFor(t *testing.T) {
+	cases := []struct {
+		name                       string
+		modeIdx                    int
+		isWindows, hasBoot, loaded bool
+		want                       string
+	}{
+		{"not loaded", 0, false, true, false, ""},
+		{"windows mode on non-windows", 1, false, true, true, "will not boot as Windows Setup"},
+		{"windows mode on windows", 1, true, true, true, ""},
+		{"dd on windows", 0, true, true, true, "may not boot from USB in DD mode"},
+		{"dd linux hybrid", 0, false, true, true, "whole device will be overwritten"},
+		{"dd linux no boot entry", 0, false, false, true, "may not boot from USB at all"},
+	}
+	for _, c := range cases {
+		if got := warningLeadFor(c.modeIdx, c.isWindows, c.hasBoot, c.loaded); !strings.Contains(got, c.want) {
+			t.Errorf("%s: got %q want substring %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestSuccessLead(t *testing.T) {
+	cases := []struct {
+		name, result, want string
+	}{
+		{"windows verified", "Done. Wrote Windows image to /dev/sdb (gpt).\nVerification: SHA-256 read-back OK", "verified by SHA-256"},
+		{"windows unverified", "Done. Wrote Windows image to /dev/sdb (gpt).", "verification was off"},
+		{"dd verified", "Done. Wrote 1 GiB to /dev/sdb (DD mode).\nDevice SHA-256: abc (verified)", "byte-for-byte and verified"},
+		{"dd unverified", "Done. Wrote 1 GiB to /dev/sdb (DD mode).", "verification was off"},
+		{"repair verified", "Bootloader repaired: rewrote the ESP.\nVerification: SHA-256 read-back OK", "rewritten and verified"},
+		{"repair unverified", "Bootloader repaired: rewrote the ESP.", "was rewritten"},
+		{"flash ok", "Flash integrity check OK: 16 GiB checked in 1 pass(es), no bad blocks found", "no bad blocks were found"},
+	}
+	for _, c := range cases {
+		if got := successLead(c.result); !strings.Contains(got, c.want) {
+			t.Errorf("%s: got %q want substring %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestViewSizeFieldErrorAndFocus(t *testing.T) {
+	isoPath := windowsTestISO(t)
+	devicePath := makeSparseFile(t, 512<<20)
+	a := newTestApp(devicePath, 512<<20, nil)
+	tt := ui.NewTester(a.view, 760, 720)
+
+	if err := tt.Click("Image"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(isoPath)
+	waitFor(t, tt, "windows auto-selected", func() bool { return tt.HasText("Automatic: Windows mode") })
+	waitFor(t, tt, "device auto-selected", func() bool { return a.devicePath.Peek() == devicePath })
+	openAdvanced(t, tt)
+	tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 260)
+	if err := tt.Click("ESP size"); err != nil {
+		t.Fatalf("focus ESP size: %v (texts=%q)", err, tt.Texts())
+	}
+	tt.Type("abc")
+	if err := tt.Click("Write…"); err != nil {
+		t.Fatalf("click write: %v (texts=%q)", err, tt.Texts())
+	}
+	waitFor(t, tt, "ESP size field error", func() bool { return a.espSizeErr.Peek() != "" })
+	if !strings.Contains(a.espSizeErr.Peek(), "512MiB") {
+		t.Errorf("field error lacks the next step: %q", a.espSizeErr.Peek())
+	}
+	info, ok := tt.AccessByRole(ui.RoleTextField, "ESP size")
+	if !ok {
+		t.Fatalf("ESP size field not found in accessibility tree")
+	}
+	if !info.Invalid {
+		t.Errorf("ESP size field not marked invalid; info=%+v", info)
+	}
+	if !strings.Contains(info.Description, "Invalid ESP size") {
+		t.Errorf("field description lacks the error message: %q", info.Description)
+	}
+	if !info.Focused {
+		t.Errorf("offending field was not focused after the failed write")
+	}
+
+	// Typing in the field clears its error immediately.
+	tt.Type("MiB")
+	tt.Frame()
+	if a.espSizeErr.Peek() != "" {
+		t.Errorf("field error not cleared on edit: %q", a.espSizeErr.Peek())
+	}
+	checkClean(t, tt)
+}
+
+func TestViewSuccessPanelCopyResult(t *testing.T) {
+	isoPath := windowsTestISO(t)
+	devicePath := makeSparseFile(t, 1<<30)
+	a := newTestApp(devicePath, 1<<30, nil)
+	var copied string
+	a.copyText = func(s string) { copied = s }
+	tt := ui.NewTester(a.view, 760, 720)
+
+	if err := tt.Click("Image"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(isoPath)
+	waitFor(t, tt, "windows auto-selected", func() bool { return tt.HasText("Automatic: Windows mode") })
+	waitFor(t, tt, "device auto-selected", func() bool { return a.devicePath.Peek() == devicePath })
+	if err := tt.Click("Write…"); err != nil {
+		t.Fatalf("click write: %v (texts=%q)", err, tt.Texts())
+	}
+	waitFor(t, tt, "success panel with verified lead", func() bool {
+		return a.statusKind.Peek() == 2 && tt.HasText("Done — written and verified by SHA-256 read-back. Bootable Windows media.")
+	})
+	if err := tt.Click("Copy result"); err != nil {
+		t.Fatalf("click copy result: %v (texts=%q)", err, tt.Texts())
+	}
+	if copied != a.status.Peek() || copied == "" {
+		t.Errorf("copied %q, want the full result %q", copied, a.status.Peek())
+	}
+	if !tt.HasText("Copied") {
+		t.Errorf("copy feedback missing; texts=%q", tt.Texts())
+	}
+	checkClean(t, tt)
+}
+
+func TestViewKeyboardShortcuts(t *testing.T) {
+	isoPath := windowsTestISO(t)
+	devicePath := makeSparseFile(t, 1<<30)
+	a := newTestApp(devicePath, 1<<30, nil)
+	a.pickImage = func() (string, error) { return isoPath, nil }
+	tt := ui.NewTester(a.view, 760, 720)
+
+	// Cmd/Ctrl+O opens the image picker (stubbed to pick our ISO).
+	tt.Key(ui.Cmd, ui.KeyO)
+	waitFor(t, tt, "image picked via shortcut", func() bool {
+		return a.imagePath.Peek() == isoPath && tt.HasText("Automatic: Windows mode")
+	})
+	waitFor(t, tt, "device auto-selected", func() bool { return a.devicePath.Peek() == devicePath })
+
+	// Cmd/Ctrl+Enter starts the write (confirm stubbed to accept).
+	tt.Key(ui.Cmd, ui.KeyEnter)
+	waitFor(t, tt, "write via shortcut completed", func() bool {
+		return !a.writing.Peek() && a.statusKind.Peek() == 2
+	})
+	checkClean(t, tt)
+}
+
+func TestViewRepairGatedForNonWindows(t *testing.T) {
+	img := testimage.Build([]testimage.File{
+		{Path: "HELLO.TXT", Data: []byte("hello\n")},
+	}, "LINVOL", true, false)
+	isoPath := filepath.Join(t.TempDir(), "linux.iso")
+	if err := os.WriteFile(isoPath, img, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	devicePath := makeSparseFile(t, 16<<20)
+	a := newTestApp(devicePath, 16<<20, nil)
+	tt := ui.NewTester(a.view, 760, 720)
+
+	if err := tt.Click("Image"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(isoPath)
+	waitFor(t, tt, "linux image inspected + device auto-selected", func() bool {
+		return tt.HasText("Automatic: DD mode") && a.devicePath.Peek() == devicePath
+	})
+	info, ok := tt.AccessByRole(ui.RoleButton, "Repair bootloader")
+	if !ok {
+		t.Fatalf("repair button not found")
+	}
+	if !info.Disabled {
+		t.Errorf("repair should be disabled for a non-Windows image")
+	}
+	if !tt.HasText("Repair bootloader needs a Windows image") {
+		t.Errorf("no visible reason for the disabled repair button; texts=%q", tt.Texts())
+	}
+	checkClean(t, tt)
+}
+
+func TestViewAdvancedSpoilerClosedByDefault(t *testing.T) {
+	isoPath := windowsTestISO(t)
+	devicePath := makeSparseFile(t, 1<<30)
+	a := newTestApp(devicePath, 1<<30, nil)
+	tt := ui.NewTester(a.view, 760, 720)
+
+	if err := tt.Click("Image"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(isoPath)
+	waitFor(t, tt, "windows auto-selected", func() bool { return tt.HasText("Automatic: Windows mode") })
+
+	// Closed by default: the normal flow (image, device, Write) needs
+	// none of this, so ESP/cluster sizes and the overrides are absent.
+	if a.advancedOpen.Peek() {
+		t.Fatalf("advanced spoiler should start closed")
+	}
+	if _, ok := tt.AccessByRole(ui.RoleTextField, "ESP size"); ok {
+		t.Errorf("ESP size field present while spoiler is closed")
+	}
+	if _, ok := tt.AccessByRole(ui.RoleCheckBox, "Force system disk"); ok {
+		t.Errorf("Force system disk present while spoiler is closed")
+	}
+	if _, ok := tt.AccessByRole(ui.RoleRadioGroup, "Data format"); ok {
+		t.Errorf("data format group present while spoiler is closed")
+	}
+	// Verify stays in the main flow (it is a safety feature, not an
+	// advanced tweak), even with the spoiler closed.
+	if _, ok := tt.AccessByRole(ui.RoleCheckBox, "Verify written data (SHA-256 read-back)"); !ok {
+		t.Errorf("Verify checkbox should be visible while spoiler is closed")
+	}
+	// The effective choices stay visible above the spoiler even while
+	// their controls are collapsed (ESP size was auto-filled from the
+	// image, so it reads as the concrete size, not "auto").
+	if !tt.HasText("Layout: GPT · UEFI boot · exFAT data · ESP 256MiB · verify on") {
+		t.Errorf("layout summary missing while spoiler closed; texts=%q", tt.Texts())
+	}
+
+	openAdvanced(t, tt)
+	if _, ok := tt.AccessByRole(ui.RoleTextField, "ESP size"); !ok {
+		t.Errorf("ESP size field missing after opening the spoiler")
+	}
+	if _, ok := tt.AccessByRole(ui.RoleCheckBox, "Force system disk"); !ok {
+		t.Errorf("Force system disk missing after opening the spoiler")
+	}
+	checkClean(t, tt)
+}
+
+func TestViewHelpDialog(t *testing.T) {
+	devicePath := makeSparseFile(t, 16<<20)
+	a := newTestApp(devicePath, 16<<20, nil)
+	tt := ui.NewTester(a.view, 760, 720)
+
+	if err := tt.Click("Help"); err != nil {
+		t.Fatalf("click help: %v (texts=%q)", err, tt.Texts())
+	}
+	waitFor(t, tt, "help dialog content", func() bool {
+		return tt.HasText("Choosing a write mode") && tt.HasText("Write vs. repair") && tt.HasText("Flash check")
+	})
+	if err := tt.Click("Close"); err != nil {
+		t.Fatalf("close help: %v (texts=%q)", err, tt.Texts())
+	}
+	waitFor(t, tt, "help dialog closed", func() bool { return !a.helpOpen.Peek() })
 	checkClean(t, tt)
 }

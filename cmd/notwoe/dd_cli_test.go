@@ -208,3 +208,89 @@ func TestWriteCLIDDSmallerFileRefusedAndForced(t *testing.T) {
 		t.Errorf("forced DD contents mismatch (len=%d)", len(raw))
 	}
 }
+
+func TestRepairCLI(t *testing.T) {
+	img := testimage.Build([]testimage.File{
+		{Path: "efi/boot/bootx64.efi", Data: []byte("EFI")},
+		{Path: "sources/boot.wim", Data: patternBytesCLI(61, 10_000)},
+		{Path: "sources/install.wim", Data: patternBytesCLI(62, 20_000)},
+	}, "REPAIRVOL", true, false)
+	isoPath := writeTempCLI(t, "win.iso", img)
+	devPath := sparseDeviceFile(t, 1<<30)
+
+	if code := run([]string{"write", "--image", isoPath, "--device", devPath, "--mode", "windows", "--yes"},
+		bytes.NewReader(nil), ioDiscard{}, ioDiscard{}); code != 0 {
+		t.Fatalf("initial windows write exit=%d", code)
+	}
+	// Corrupt the ESP boot sector (first partition starts at 1 MiB).
+	f, err := os.OpenFile(devPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(make([]byte, 512), 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	var stdout bytes.Buffer
+	if code := run([]string{"repair", "--image", isoPath, "--device", devPath, "--yes"},
+		bytes.NewReader(nil), &stdout, ioDiscard{}); code != 0 {
+		t.Fatalf("repair exit=%d stdout=%s", code, stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "Bootloader repaired") {
+		t.Errorf("repair output missing result:\n%s", stdout.String())
+	}
+	raw, err := os.ReadFile(devPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw[(1<<20)+510] != 0x55 || raw[(1<<20)+511] != 0xAA {
+		t.Errorf("ESP boot sector signature not restored")
+	}
+}
+
+func TestWriteSingleLegacyCLI(t *testing.T) {
+	img := testimage.Build([]testimage.File{
+		{Path: "efi/boot/bootx64.efi", Data: []byte("EFI")},
+		{Path: "bootmgr", Data: []byte("BOOTMGR")},
+		{Path: "sources/boot.wim", Data: patternBytesCLI(71, 10_000)},
+		{Path: "sources/install.wim", Data: patternBytesCLI(72, 20_000)},
+	}, "SINGLECLI", true, false)
+	isoPath := writeTempCLI(t, "win.iso", img)
+	devPath := sparseDeviceFile(t, 1<<30)
+
+	var stdout bytes.Buffer
+	code := run([]string{"write", "--image", isoPath, "--device", devPath, "--mode", "windows",
+		"--layout", "single-fat32", "--boot-mode", "legacy", "--partition-style", "mbr", "--yes"},
+		bytes.NewReader(nil), &stdout, ioDiscard{})
+	if code != 0 {
+		t.Fatalf("single legacy write exit=%d stdout=%s", code, stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "single FAT32") || !strings.Contains(stdout.String(), "legacy BIOS") {
+		t.Errorf("stdout missing single/legacy summary:\n%s", stdout.String())
+	}
+	raw, err := os.ReadFile(devPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw[0x1BE+4] != 0x0C || raw[0x1BE] != 0x80 || raw[0] != 0xFA {
+		t.Errorf("MBR p1 type=0x%02x boot=0x%02x first=0x%02x", raw[0x1BE+4], raw[0x1BE], raw[0])
+	}
+	if raw[(1<<20)+90] != 0xFA {
+		t.Errorf("VBR boot code missing")
+	}
+	// Explicit exFAT with the single-FAT32 layout is rejected up front and
+	// leaves the device untouched beyond the earlier write.
+	if code := run([]string{"write", "--image", isoPath, "--device", devPath, "--mode", "windows",
+		"--layout", "single-fat32", "--data-format", "exfat", "--yes"},
+		bytes.NewReader(nil), ioDiscard{}, ioDiscard{}); code == 0 {
+		t.Errorf("single-fat32 with --data-format exfat accepted")
+	}
+	// Legacy with GPT is rejected by preflight.
+	dev2 := sparseDeviceFile(t, 1<<30)
+	if code := run([]string{"write", "--image", isoPath, "--device", dev2, "--mode", "windows",
+		"--boot-mode", "legacy", "--partition-style", "gpt", "--yes"},
+		bytes.NewReader(nil), ioDiscard{}, ioDiscard{}); code == 0 {
+		t.Errorf("legacy+GPT accepted")
+	}
+}

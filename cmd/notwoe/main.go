@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+
+	"github.com/rizdarmwn/notwoe"
 )
 
 // notwoe — cross-platform ISO writer (CLI).
@@ -12,8 +14,6 @@ import (
 //   dd      raw sector copy (like Caligula), with SHA-256 verification
 //   windows partitioned: GPT/MBR + FAT32 EFI system partition + exFAT data
 //           partition containing the full Windows installation image
-
-var version = "dev"
 
 const usageText = `notwoe - ISO writer (cross-platform, CLI)
 
@@ -24,7 +24,10 @@ Commands:
   list                 List block devices
   info <image>         Inspect an ISO/UDF image
   write                Write an image to a device
+  check                Bad-block/flash-integrity check of a device (destructive)
+  repair               Rewrite a device's EFI System Partition from an image
   version              Print version
+  check-update         Check GitHub for the latest stable release
 
 Write flags:
   --image <path>        Source ISO/image (required)
@@ -40,12 +43,20 @@ Write flags:
                         exfat; fat32 cannot hold files over 4 GiB)
   --label <text>       Volume label (default: from ISO volume id)
   --esp-size <size>     EFI system partition size e.g. 512MiB (auto by default)
+  --esp-cluster-size <size>
+                        ESP FAT32 cluster size e.g. 4KiB (auto by default)
+  --data-cluster-size <size>
+                        Data partition cluster size e.g. 32KiB (auto)
   --device-size <size>  Size for a new/empty disk-image file (windows mode)
   --yes                 Skip the confirmation prompt
   --force               Allow mounted devices, resizing an existing disk
                         image file, and (windows mode) non-Windows images
   --force-system-disk   Allow writing to the disk containing '/'
   --skip-verify         Skip SHA-256 read-back verification
+  --check-flash         Run a bad-block/flash-integrity check of the whole
+                        device before writing (slow; overwrites the device,
+                        then the image is written)
+  --integrity-passes N  Flash check passes (default 1, max 8)
 
 Examples:
   notwoe list
@@ -71,12 +82,18 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, usageText)
 		return 0
 	case "version", "-v", "--version":
-		fmt.Fprintf(stdout, "notwoe %s\n", version)
+		fmt.Fprintf(stdout, "notwoe %s\n", notwoe.Version)
 		return 0
 	case "list", "ls", "devices":
 		return runList(args[1:], stdout, stderr)
+	case "check-update", "update-check":
+		return runCheckUpdate(args[1:], stdout, stderr)
 	case "info":
 		return runInfo(args[1:], stdout, stderr)
+	case "check":
+		return runCheck(args[1:], stdin, stdout, stderr)
+	case "repair":
+		return runRepair(args[1:], stdin, stdout, stderr)
 	case "write":
 		return runWrite(args[1:], stdin, stdout, stderr)
 	default:

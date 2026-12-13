@@ -228,3 +228,19 @@ func TestEXFATEntrySetLargeFile(t *testing.T) {
 		t.Errorf("requiredBytes=%d should exceed the image data size", plan.requiredBytes())
 	}
 }
+
+func TestExfatClusterSizeOverride(t *testing.T) {
+	files := planFilesFromMap(map[string][]byte{"a.bin": patternBytes(62, 200_000)})
+	plan, err := planEXFAT(files, exfatOptions{Label: "X", ClusterSize: 65536})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.clusterSize != 65536 {
+		t.Errorf("clusterSize=%d want 65536", plan.clusterSize)
+	}
+	for _, bad := range []uint32{1000, 12345, 64 << 20} {
+		if _, err := planEXFAT(files, exfatOptions{Label: "X", ClusterSize: bad}); err == nil {
+			t.Errorf("cluster=%d: expected error", bad)
+		}
+	}
+}

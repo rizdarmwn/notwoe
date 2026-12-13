@@ -756,6 +756,64 @@ func (u *udfBackend) listFiles() ([]SourceFile, error) {
 	return files, nil
 }
 
+func (u *udfBackend) openReaderAt(f SourceFile) (io.ReaderAt, error) {
+	icb, ok := f.ref.(lbAddr)
+	if !ok {
+		return nil, fmt.Errorf("internal: bad UDF reference for %s", f.Path)
+	}
+	fe, err := u.readFileEntry(icb)
+	if err != nil {
+		return nil, err
+	}
+	return &segmentReaderAt{ra: u.f, segments: fe.segments, size: f.Size}, nil
+}
+
+// segmentReaderAt reads segmented UDF file data at arbitrary offsets.
+type segmentReaderAt struct {
+	ra       io.ReaderAt
+	segments []udfSegment
+	size     int64
+}
+
+func (r *segmentReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, fmt.Errorf("negative offset %d", off)
+	}
+	if off >= r.size {
+		return 0, io.EOF
+	}
+	var done int
+	var segStart int64
+	for _, seg := range r.segments {
+		segEnd := segStart + seg.length
+		if off < segEnd && done < len(p) {
+			start := max(off, segStart)
+			want := int(min(segEnd-start, int64(len(p)-done)))
+			dst := p[done : done+want]
+			if seg.zero {
+				for i := range dst {
+					dst[i] = 0
+				}
+				done += want
+			} else {
+				n, err := r.ra.ReadAt(dst, seg.absOffset+(start-segStart))
+				done += n
+				if err != nil {
+					return done, err
+				}
+			}
+		}
+		segStart = segEnd
+		if done >= len(p) {
+			break
+		}
+	}
+	if done < len(p) {
+		return done, io.EOF
+	}
+	return done, nil
+}
+
 func (u *udfBackend) openFile(f SourceFile) (io.ReadCloser, error) {
 	icb, ok := f.ref.(lbAddr)
 	if !ok {

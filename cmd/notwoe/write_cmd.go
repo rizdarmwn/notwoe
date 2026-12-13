@@ -15,9 +15,13 @@ const writeUsage = `Usage: notwoe write --image <iso> --device <dev> [--mode aut
 
 type writeFlags struct {
 	image, device, mode, partitionStyle, dataFormat, label string
+	layout, bootMode                                       string
 	espSizeStr, deviceSizeStr                              string
+	espClusterStr, dataClusterStr, splitPartSizeStr        string
 	force, forceSystem, yes, skipVerify                    bool
 	allowNonWindows                                        bool
+	checkFlash                                             bool
+	integrityPasses                                        int
 }
 
 func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -28,11 +32,16 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.StringVar(&fl.device, "device", "", "target block device or disk image file")
 	fs.StringVar(&fl.device, "d", "", "target block device or disk image file")
 	fs.StringVar(&fl.mode, "mode", "auto", "auto|dd|windows")
+	fs.StringVar(&fl.layout, "layout", "standard", "standard|single-fat32 (windows mode)")
+	fs.StringVar(&fl.bootMode, "boot-mode", "uefi", "uefi|legacy BIOS boot (windows mode; legacy requires --partition-style mbr)")
 	fs.StringVar(&fl.partitionStyle, "partition-style", "gpt", "gpt|mbr (windows mode)")
-	fs.StringVar(&fl.dataFormat, "data-format", "exfat", "exfat|fat32 data partition format (windows mode)")
+	fs.StringVar(&fl.dataFormat, "data-format", "", "exfat (default)|fat32 data partition format (windows mode)")
 	fs.StringVar(&fl.partitionStyle, "partition", "gpt", "gpt|mbr (windows mode)")
+	fs.StringVar(&fl.splitPartSizeStr, "split-part-size", "", "max install.swm part size in single-fat32 layout, e.g. 3800MiB (default: FAT32 4GiB-1)")
 	fs.StringVar(&fl.label, "label", "", "volume label")
 	fs.StringVar(&fl.espSizeStr, "esp-size", "", "EFI system partition size, e.g. 512MiB")
+	fs.StringVar(&fl.espClusterStr, "esp-cluster-size", "", "ESP FAT32 cluster size, e.g. 4KiB (auto by default)")
+	fs.StringVar(&fl.dataClusterStr, "data-cluster-size", "", "data partition cluster size, e.g. 32KiB (auto by default)")
 	fs.StringVar(&fl.deviceSizeStr, "device-size", "", "size for a new/empty disk image file, e.g. 16GiB")
 	fs.BoolVar(&fl.force, "force", false, "allow mounted devices / resizing / non-Windows images")
 	fs.BoolVar(&fl.forceSystem, "force-system-disk", false, "allow overwriting the system disk")
@@ -40,7 +49,13 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.BoolVar(&fl.yes, "y", false, "skip confirmation prompt")
 	fs.BoolVar(&fl.skipVerify, "skip-verify", false, "skip SHA-256 verification")
 	fs.BoolVar(&fl.allowNonWindows, "allow-non-windows", false, "windows mode: allow images that are not Windows install media")
+	fs.BoolVar(&fl.checkFlash, "check-flash", false, "run bad-block/flash-integrity check of the whole device before writing (slow, destructive)")
+	fs.IntVar(&fl.integrityPasses, "integrity-passes", 1, "flash integrity check passes (1-8, with --check-flash)")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fl.integrityPasses < 1 || fl.integrityPasses > 8 {
+		fmt.Fprintf(stderr, "notwoe: invalid --integrity-passes %d (want 1-8)\n", fl.integrityPasses)
 		return 2
 	}
 	if fl.image == "" || fl.device == "" {
@@ -62,6 +77,23 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		espSize = v
 	}
+	var espClusterSize, dataClusterSize int64
+	if fl.espClusterStr != "" {
+		v, err := notwoe.ParseSize(fl.espClusterStr)
+		if err != nil || v <= 0 {
+			fmt.Fprintf(stderr, "notwoe: invalid --esp-cluster-size %q\n", fl.espClusterStr)
+			return 2
+		}
+		espClusterSize = v
+	}
+	if fl.dataClusterStr != "" {
+		v, err := notwoe.ParseSize(fl.dataClusterStr)
+		if err != nil || v <= 0 {
+			fmt.Fprintf(stderr, "notwoe: invalid --data-cluster-size %q\n", fl.dataClusterStr)
+			return 2
+		}
+		dataClusterSize = v
+	}
 	if fl.deviceSizeStr != "" {
 		v, err := notwoe.ParseSize(fl.deviceSizeStr)
 		if err != nil || v <= 0 {
@@ -69,6 +101,15 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 2
 		}
 		deviceSizeFlag = v
+	}
+	var splitPartSize int64
+	if fl.splitPartSizeStr != "" {
+		v, err := notwoe.ParseSize(fl.splitPartSizeStr)
+		if err != nil || v <= 0 {
+			fmt.Fprintf(stderr, "notwoe: invalid --split-part-size %q\n", fl.splitPartSizeStr)
+			return 2
+		}
+		splitPartSize = v
 	}
 
 	// --- source preflight ---
@@ -152,13 +193,20 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	verify := !fl.skipVerify
 	winOpts := notwoe.WindowsOptions{
-		PartitionStyle: fl.partitionStyle,
-		DataFormat:     fl.dataFormat,
-		Label:          fl.label,
-		ESPSize:        espSize,
-		Force:          fl.force || fl.allowNonWindows,
-		Verify:         verify,
-		VolumeID:       notwoe.RandomVolumeID(),
+		Layout:          fl.layout,
+		BootMode:        fl.bootMode,
+		PartitionStyle:  fl.partitionStyle,
+		DataFormat:      fl.dataFormat,
+		ESPClusterSize:  espClusterSize,
+		DataClusterSize: dataClusterSize,
+		SplitPartSize:   splitPartSize,
+		Label:           fl.label,
+		ESPSize:         espSize,
+		Force:           fl.force || fl.allowNonWindows,
+		Verify:          verify,
+		CheckIntegrity:  fl.checkFlash,
+		IntegrityPasses: fl.integrityPasses,
+		VolumeID:        notwoe.RandomVolumeID(),
 	}
 	var layout *notwoe.WindowsLayout
 	var resizeTo int64
@@ -256,7 +304,17 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "  Device: %s%s\n", fl.device, map[bool]string{true: " (new disk image file)", false: ""}[!targetExists])
 	fmt.Fprintf(stdout, "  Mode:   %s\n", resolved)
 	if resolvedWindows {
-		fmt.Fprintf(stdout, "  Partitions: %s, ESP %s + data %s (device %s)\n", layout.Style, notwoe.FormatBytes(layout.ESPSizeBytes), notwoe.FormatBytes(int64(layout.DataSectors)*512), notwoe.FormatBytes(winDeviceSize))
+		if layout.Layout == "single-fat32" {
+			fmt.Fprintf(stdout, "  Partitions: %s, single FAT32 %s (device %s)\n", layout.Style, notwoe.FormatBytes(int64(layout.DataSectors)*512), notwoe.FormatBytes(winDeviceSize))
+			if layout.InstallSplitParts > 1 {
+				fmt.Fprintf(stdout, "  Install:  %s split into %d parts (max %s each)\n", layout.InstallImage, layout.InstallSplitParts, notwoe.FormatBytes(layout.SplitPartSize))
+			}
+		} else {
+			fmt.Fprintf(stdout, "  Partitions: %s, ESP %s + data %s (device %s)\n", layout.Style, notwoe.FormatBytes(layout.ESPSizeBytes), notwoe.FormatBytes(int64(layout.DataSectors)*512), notwoe.FormatBytes(winDeviceSize))
+		}
+		if layout.BootMode == "legacy" {
+			fmt.Fprintln(stdout, "  Boot:   legacy BIOS (MBR/VBR boot code installed)")
+		}
 		fmt.Fprintf(stdout, "  Label:  %s\n", layout.Label)
 		if !src.Info().Windows.IsWindows {
 			fmt.Fprintln(stdout, "  WARNING: image was not detected as a Windows installation medium (forced)")
@@ -265,6 +323,9 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  Bytes:  %s (raw copy to start of device)\n", notwoe.FormatBytes(winDeviceSize))
 	}
 	fmt.Fprintf(stdout, "  Verify: %v (SHA-256 read-back)\n", verify)
+	if fl.checkFlash {
+		fmt.Fprintf(stdout, "  Flash check: bad-block/integrity, %d pass(es) before writing (slow)\n", fl.integrityPasses)
+	}
 	fmt.Fprintln(stdout, "  WARNING: all data on the target device will be overwritten.")
 	if !fl.yes {
 		fmt.Fprint(stderr, "Type YES to continue: ")
@@ -321,16 +382,21 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			}
 			fmt.Fprintf(stdout, "  Partition %d: %s, %s at LBA %d\n", p.Number, tname, notwoe.FormatBytes(int64(p.SectorCount)*512), p.StartSector)
 		}
-		if res.InstallImage != "" {
+		if res.InstallSplitParts > 1 {
+			fmt.Fprintf(stdout, "  Install image: %s split into %d parts\n", res.InstallImage, res.InstallSplitParts)
+		} else if res.InstallImage != "" {
 			fmt.Fprintf(stdout, "  Install image: %s sha256:%s\n", res.InstallImage, res.InstallSHA256)
 		}
 		if res.Verified {
 			fmt.Fprintln(stdout, "  Verification: SHA-256 read-back OK")
 		}
+		if res.IntegrityChecked {
+			fmt.Fprintf(stdout, "  Flash integrity: OK (%s checked, %d pass(es))\n", notwoe.FormatBytes(res.IntegrityBytes), res.IntegrityPasses)
+		}
 		return 0
 	}
 
-	res, err := notwoe.WriteDDImage(fl.image, dev, notwoe.DDOptions{Verify: verify, Progress: prog})
+	res, err := notwoe.WriteDDImage(fl.image, dev, notwoe.DDOptions{Verify: verify, Progress: prog, CheckIntegrity: fl.checkFlash, IntegrityPasses: fl.integrityPasses})
 	prog.Finish()
 	if err != nil {
 		fmt.Fprintf(stderr, "notwoe: %v\n", err)
@@ -340,6 +406,9 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "  Source SHA-256: %s\n", res.SourceSHA256)
 	if res.Verified {
 		fmt.Fprintf(stdout, "  Device SHA-256: %s (verified)\n", res.DeviceSHA256)
+	}
+	if res.IntegrityChecked {
+		fmt.Fprintf(stdout, "  Flash integrity: OK (%s checked, %d pass(es))\n", notwoe.FormatBytes(res.IntegrityBytes), res.IntegrityPasses)
 	}
 	return 0
 }

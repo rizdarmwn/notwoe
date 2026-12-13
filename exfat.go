@@ -14,8 +14,9 @@ import (
 )
 
 type exfatOptions struct {
-	Label    string
-	VolumeID uint32
+	Label       string
+	VolumeID    uint32
+	ClusterSize uint32 // bytes; 0 = auto, else a power of two between 512 and 32 MiB
 }
 
 type exfatInfo struct {
@@ -100,7 +101,15 @@ func planEXFAT(files []planFile, opts exfatOptions) (*exfatPlan, error) {
 	for _, f := range fileNodes {
 		dataBytes += f.size
 	}
-	plan.clusterSize = chooseExFATClusterSize(dataBytes)
+	if opts.ClusterSize != 0 {
+		cs := opts.ClusterSize
+		if cs < 512 || cs > 32<<20 || (cs&(cs-1)) != 0 {
+			return nil, fmt.Errorf("invalid exFAT cluster size %d (want a power of two between 512 and 32 MiB)", cs)
+		}
+		plan.clusterSize = cs
+	} else {
+		plan.clusterSize = chooseExFATClusterSize(dataBytes)
+	}
 	plan.upcase = buildUpcaseTable()
 	plan.upcaseChecksum = exfatChecksum32(plan.upcase)
 	plan.upcaseClusters = uint32(ceilDivInt64(int64(len(plan.upcase)), int64(plan.clusterSize)))
@@ -234,7 +243,7 @@ func buildUpcaseTable() []byte {
 
 // writeEXFAT writes a complete exFAT volume into the partition at offset.
 // partitionSectors is the full partition size; plan.clusterSize is preserved.
-func writeEXFAT(w io.WriterAt, partitionOffset int64, partitionSectors uint64, plan *exfatPlan, opts exfatOptions, progress func(int64)) error {
+func writeEXFAT(w io.WriterAt, partitionOffset int64, partitionSectors uint64, plan *exfatPlan, opts exfatOptions, progress func(int64) error) error {
 	cs := plan.clusterSize
 	spc := cs / 512
 	// Layout iteration for actual partition size.
@@ -426,7 +435,10 @@ func writeEXFAT(w io.WriterAt, partitionOffset int64, partitionSectors uint64, p
 				nw, ew := dst.Write(buf[:nr])
 				copied += int64(nw)
 				if progress != nil {
-					progress(int64(nw))
+					if perr := progress(int64(nw)); perr != nil {
+						rc.Close()
+						return perr
+					}
 				}
 				if ew != nil {
 					rc.Close()

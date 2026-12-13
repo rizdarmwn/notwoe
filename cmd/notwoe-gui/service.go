@@ -41,23 +41,201 @@ func wrapPermission(path string, err error) error {
 	return &permissionError{path: path, err: err}
 }
 
+// deviceDisplayName renders a target for confirm summaries: the
+// device's model, size and serial (looked up in the device list) plus
+// its path, so a physical target is recognisable as a specific drive,
+// not just /dev/sdX. Paths with no listed device (disk-image files)
+// render as themselves.
+func deviceDisplayName(path string) string {
+	if devs, err := notwoe.ListDevices(); err == nil {
+		for _, d := range devs {
+			if d.Path == path {
+				return deviceLabel(d) + " (" + path + ")"
+			}
+		}
+	}
+	return path
+}
+
 func isPermissionError(err error) bool {
 	var pe *permissionError
 	return errors.As(err, &pe)
 }
 
 type writeRequest struct {
-	imagePath      string
-	devicePath     string
-	mode           string // auto, dd, windows
-	partitionStyle string // gpt, mbr (windows mode)
-	dataFormat     string // exfat (default) or fat32 (windows mode)
-	label          string
-	espSize        int64
-	deviceSize     int64 // for a new/empty disk-image file
-	force          bool
-	forceSystem    bool
-	verify         bool
+	imagePath       string
+	devicePath      string
+	mode            string // auto, dd, windows
+	layout          string // standard (default) or single-fat32 (windows mode)
+	bootMode        string // uefi (default) or legacy (windows mode); "" = auto for repair
+	partitionStyle  string // gpt, mbr (windows mode)
+	dataFormat      string // exfat (default) or fat32 (windows mode)
+	label           string
+	espSize         int64
+	espClusterSize  int64
+	dataClusterSize int64
+	splitPartSize   int64 // single-fat32 WIM part cap; 0 = FAT32 max
+	deviceSize      int64 // for a new/empty disk-image file
+	force           bool
+	forceSystem     bool
+	verify          bool
+	checkIntegrity  bool   // bad-block/flash-integrity check before writing (or standalone)
+	integrityPasses int    // 0 = 1 pass
+	action          string // "write" (default), "repair" (bootloader repair), or "check" (flash integrity)
+}
+
+func integrityPassesOrDefault(req writeRequest) (int, error) {
+	if req.integrityPasses == 0 {
+		return 1, nil
+	}
+	if req.integrityPasses < 1 || req.integrityPasses > 8 {
+		return 0, fmt.Errorf("invalid flash-integrity passes %d (want 1-8)", req.integrityPasses)
+	}
+	return req.integrityPasses, nil
+}
+
+// preparedRepair is a preflighted bootloader-repair operation.
+type preparedRepair struct {
+	req     writeRequest
+	src     *notwoe.Source
+	opts    notwoe.WindowsOptions
+	summary string
+}
+
+func (p *preparedRepair) close() {
+	if p.src != nil {
+		_ = p.src.Close()
+		p.src = nil
+	}
+}
+
+// prepareRepair runs repair preflight: source/device checks and safety,
+// without modifying the device.
+func prepareRepair(req writeRequest) (*preparedRepair, error) {
+	srcInfo, err := os.Stat(req.imagePath)
+	if err != nil {
+		return nil, fmt.Errorf("image: %w", err)
+	}
+	if srcInfo.IsDir() {
+		return nil, fmt.Errorf("image %s is a directory", req.imagePath)
+	}
+	tInfo, err := os.Stat(req.devicePath)
+	if err != nil {
+		return nil, fmt.Errorf("device: %w", err)
+	}
+	if tInfo.IsDir() {
+		return nil, fmt.Errorf("device %s is a directory", req.devicePath)
+	}
+	if notwoe.IsCharDeviceInfo(tInfo) {
+		return nil, fmt.Errorf("refusing to repair on character device %s", req.devicePath)
+	}
+	isBlock := notwoe.IsBlockDeviceInfo(tInfo)
+	if !isBlock && !tInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("device %s is not a regular file or block device", req.devicePath)
+	}
+	if notwoe.SamePathFile(req.imagePath, req.devicePath) {
+		return nil, fmt.Errorf("image and device are the same file (%s) — refusing", req.devicePath)
+	}
+	src, err := notwoe.OpenSource(req.imagePath)
+	if err != nil {
+		return nil, err
+	}
+	if isBlock {
+		if err := notwoe.CheckDeviceSafety(req.devicePath, false, req.force, req.forceSystem); err != nil {
+			_ = src.Close()
+			return nil, err
+		}
+	}
+	opts := notwoe.WindowsOptions{
+		BootMode:        req.bootMode,
+		Label:           req.label,
+		ESPClusterSize:  req.espClusterSize,
+		DataClusterSize: req.dataClusterSize,
+		Force:           req.force,
+		Verify:          req.verify,
+		VolumeID:        notwoe.RandomVolumeID(),
+	}
+	summary := fmt.Sprintf("WARNING: THE EFI SYSTEM PARTITION ON %s WILL BE REWRITTEN.\n\nImage:  %s (%s)\nDevice: %s\nThe data partition is left untouched.", req.devicePath, req.imagePath, notwoe.FormatBytes(srcInfo.Size()), deviceDisplayName(req.devicePath))
+	return &preparedRepair{req: req, src: src, opts: opts, summary: summary}, nil
+}
+
+// executeRepair opens the device and rewrites its ESP from the source image.
+func (p *preparedRepair) executeRepair(prog *notwoe.ProgressReporter) (string, error) {
+	defer p.close()
+	dev, err := notwoe.OpenBlockDevice(p.req.devicePath, false)
+	if err != nil {
+		return "", wrapPermission(p.req.devicePath, err)
+	}
+	defer dev.Close()
+	p.opts.Progress = prog
+	return notwoe.RepairBootloader(p.src, dev, p.opts)
+}
+
+// preparedCheck is a preflighted standalone flash-integrity check.
+type preparedCheck struct {
+	req     writeRequest
+	passes  int
+	summary string
+}
+
+// prepareCheck validates the target device for a destructive flash-integrity
+// check, without modifying it.
+func prepareCheck(req writeRequest) (*preparedCheck, error) {
+	if strings.TrimSpace(req.devicePath) == "" {
+		return nil, fmt.Errorf("choose a device to check")
+	}
+	passes, err := integrityPassesOrDefault(req)
+	if err != nil {
+		return nil, err
+	}
+	tInfo, err := os.Stat(req.devicePath)
+	if err != nil {
+		return nil, fmt.Errorf("device: %w", err)
+	}
+	if tInfo.IsDir() {
+		return nil, fmt.Errorf("device %s is a directory", req.devicePath)
+	}
+	if notwoe.IsCharDeviceInfo(tInfo) {
+		return nil, fmt.Errorf("refusing to check character device %s", req.devicePath)
+	}
+	isBlock := notwoe.IsBlockDeviceInfo(tInfo)
+	if !isBlock && !tInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("device %s is not a regular file or block device", req.devicePath)
+	}
+	size := tInfo.Size()
+	if isBlock {
+		if err := notwoe.CheckDeviceSafety(req.devicePath, false, req.force, req.forceSystem); err != nil {
+			return nil, err
+		}
+		sz, err := notwoe.ProbeDeviceSize(req.devicePath)
+		if err != nil {
+			return nil, wrapPermission(req.devicePath, fmt.Errorf("cannot determine size of %s: %w", req.devicePath, err))
+		}
+		size = sz
+	}
+	if size <= 0 {
+		return nil, fmt.Errorf("device %s has size %d", req.devicePath, size)
+	}
+	summary := fmt.Sprintf("WARNING: FLASH INTEGRITY CHECK WILL OVERWRITE THE ENTIRE DEVICE %s WITH TEST PATTERNS.\n\nDevice: %s (%s)\nPasses: %d\nAll data on the device will be destroyed.", req.devicePath, deviceDisplayName(req.devicePath), notwoe.FormatBytes(size), passes)
+	return &preparedCheck{req: req, passes: passes, summary: summary}, nil
+}
+
+// executeCheck opens the device and runs the bad-block/flash-integrity check.
+func (p *preparedCheck) executeCheck(prog *notwoe.ProgressReporter) (string, error) {
+	dev, err := notwoe.OpenBlockDevice(p.req.devicePath, false)
+	if err != nil {
+		return "", wrapPermission(p.req.devicePath, err)
+	}
+	defer dev.Close()
+	if prog != nil {
+		prog.SetTotal(2 * int64(p.passes) * dev.Size())
+	}
+	res, err := notwoe.CheckFlashIntegrity(dev, notwoe.IntegrityOptions{Passes: p.passes, Progress: prog})
+	if err != nil {
+		// Includes the FAILED summary with the first bad range.
+		return "", err
+	}
+	return res.Summary(), nil
 }
 
 type preparedWrite struct {
@@ -157,13 +335,20 @@ func prepareWrite(req writeRequest) (*preparedWrite, error) {
 	}
 
 	winOpts := notwoe.WindowsOptions{
-		PartitionStyle: req.partitionStyle,
-		DataFormat:     req.dataFormat,
-		Label:          req.label,
-		ESPSize:        req.espSize,
-		Force:          req.force,
-		Verify:         req.verify,
-		VolumeID:       notwoe.RandomVolumeID(),
+		Layout:          req.layout,
+		BootMode:        req.bootMode,
+		PartitionStyle:  req.partitionStyle,
+		DataFormat:      req.dataFormat,
+		ESPClusterSize:  req.espClusterSize,
+		DataClusterSize: req.dataClusterSize,
+		SplitPartSize:   req.splitPartSize,
+		Label:           req.label,
+		ESPSize:         req.espSize,
+		Force:           req.force,
+		Verify:          req.verify,
+		CheckIntegrity:  req.checkIntegrity,
+		IntegrityPasses: req.integrityPasses,
+		VolumeID:        notwoe.RandomVolumeID(),
 	}
 	prep.winOpts = winOpts
 
@@ -245,17 +430,35 @@ func (p *preparedWrite) buildSummary(imageSize int64) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "WARNING: ALL DATA ON %s WILL BE WIPED CLEAN.\n\n", p.req.devicePath)
 	fmt.Fprintf(&b, "Image:  %s (%s)\n", p.req.imagePath, notwoe.FormatBytes(imageSize))
-	fmt.Fprintf(&b, "Device: %s\n", p.req.devicePath)
-	fmt.Fprintf(&b, "Mode:   %s\n", p.mode)
+	fmt.Fprintf(&b, "Device: %s\n", deviceDisplayName(p.req.devicePath))
 	if p.mode == "windows" {
-		dataFmt := "exFAT"
-		if p.layout.DataFormat == "fat32" {
-			dataFmt = "FAT32"
+		b.WriteString("Mode:   Windows (partitioned)\n")
+	} else {
+		b.WriteString("Mode:   DD (raw copy)\n")
+	}
+	if p.mode == "windows" {
+		if p.layout.Layout == "single-fat32" {
+			fmt.Fprintf(&b, "Format: single FAT32 partition\n")
+			fmt.Fprintf(&b, "Clusters: %s\n", notwoe.FormatBytes(p.layout.DataClusterBytes))
+			fmt.Fprintf(&b, "Partitions: %s, single FAT32 %s (device %s)\n",
+				p.layout.Style, notwoe.FormatBytes(int64(p.layout.DataSectors)*512), notwoe.FormatBytes(p.winDeviceSize))
+			if p.layout.InstallSplitParts > 1 {
+				fmt.Fprintf(&b, "Install:  %s split into %d parts (max %s each)\n", p.layout.InstallImage, p.layout.InstallSplitParts, notwoe.FormatBytes(p.layout.SplitPartSize))
+			}
+		} else {
+			dataFmt := "exFAT"
+			if p.layout.DataFormat == "fat32" {
+				dataFmt = "FAT32"
+			}
+			fmt.Fprintf(&b, "Format: ESP FAT32 + data %s\n", dataFmt)
+			fmt.Fprintf(&b, "Clusters: ESP %s + data %s\n", notwoe.FormatBytes(p.layout.ESPClusterBytes), notwoe.FormatBytes(p.layout.DataClusterBytes))
+			fmt.Fprintf(&b, "Partitions: %s, ESP %s + data %s (device %s)\n",
+				p.layout.Style, notwoe.FormatBytes(p.layout.ESPSizeBytes),
+				notwoe.FormatBytes(int64(p.layout.DataSectors)*512), notwoe.FormatBytes(p.winDeviceSize))
 		}
-		fmt.Fprintf(&b, "Format: ESP FAT32 + data %s\n", dataFmt)
-		fmt.Fprintf(&b, "Partitions: %s, ESP %s + data %s (device %s)\n",
-			p.layout.Style, notwoe.FormatBytes(p.layout.ESPSizeBytes),
-			notwoe.FormatBytes(int64(p.layout.DataSectors)*512), notwoe.FormatBytes(p.winDeviceSize))
+		if p.layout.BootMode == "legacy" {
+			b.WriteString("Boot:   legacy BIOS (MBR/VBR boot code installed)\n")
+		}
 		fmt.Fprintf(&b, "Label:  %s\n", p.layout.Label)
 		if !p.src.Info().Windows.IsWindows {
 			b.WriteString("WARNING: image was not detected as a Windows installation medium (forced)\n")
@@ -264,7 +467,18 @@ func (p *preparedWrite) buildSummary(imageSize int64) string {
 		b.WriteString("Format: raw image copy (no filesystem created)\n")
 		fmt.Fprintf(&b, "Bytes:  %s (raw copy to start of device)\n", notwoe.FormatBytes(p.winDeviceSize))
 	}
-	fmt.Fprintf(&b, "Verify: %v (SHA-256 read-back)", p.req.verify)
+	verifyWord := "off"
+	if p.req.verify {
+		verifyWord = "on"
+	}
+	fmt.Fprintf(&b, "Verify: %s (SHA-256 read-back)", verifyWord)
+	if p.req.checkIntegrity {
+		passes := p.req.integrityPasses
+		if passes == 0 {
+			passes = 1
+		}
+		fmt.Fprintf(&b, "\nFlash check: bad-block/integrity, %d pass(es) before writing (slow)", passes)
+	}
 	return b.String()
 }
 
@@ -304,11 +518,16 @@ func (p *preparedWrite) execute(prog *notwoe.ProgressReporter) (string, error) {
 			}
 			fmt.Fprintf(&b, "Partition %d: %s, %s at LBA %d\n", part.Number, name, notwoe.FormatBytes(int64(part.SectorCount)*512), part.StartSector)
 		}
-		if res.InstallImage != "" {
+		if res.InstallSplitParts > 1 {
+			fmt.Fprintf(&b, "Install image: %s split into %d parts\n", res.InstallImage, res.InstallSplitParts)
+		} else if res.InstallImage != "" {
 			fmt.Fprintf(&b, "Install image: %s sha256:%s\n", res.InstallImage, res.InstallSHA256)
 		}
 		if res.Verified {
 			b.WriteString("Verification: SHA-256 read-back OK")
+		}
+		if res.IntegrityChecked {
+			fmt.Fprintf(&b, "\nFlash integrity: OK (%s checked, %d pass(es))", notwoe.FormatBytes(res.IntegrityBytes), res.IntegrityPasses)
 		}
 		return b.String(), nil
 	}
@@ -321,6 +540,9 @@ func (p *preparedWrite) execute(prog *notwoe.ProgressReporter) (string, error) {
 	fmt.Fprintf(&b, "Source SHA-256: %s\n", res.SourceSHA256)
 	if res.Verified {
 		fmt.Fprintf(&b, "Device SHA-256: %s (verified)", res.DeviceSHA256)
+	}
+	if res.IntegrityChecked {
+		fmt.Fprintf(&b, "\nFlash integrity: OK (%s checked, %d pass(es))", notwoe.FormatBytes(res.IntegrityBytes), res.IntegrityPasses)
 	}
 	return b.String(), nil
 }

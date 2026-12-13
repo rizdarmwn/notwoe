@@ -247,6 +247,15 @@ func ReadGPT(r io.ReaderAt, totalSectors uint64) ([]PartitionSpec, GUID, error) 
 // writeMBR writes up to 4 MBR partitions (type bytes, boot flag). Disks over
 // 2TiB cannot be represented; callers must check.
 func writeMBR(w io.WriterAt, parts []PartitionSpec, diskSignature uint32) error {
+	return writeMBRWithCode(w, parts, diskSignature, nil)
+}
+
+// writeMBRWithCode is writeMBR with optional boot code in the first 440
+// bytes (before the disk signature at offset 440).
+func writeMBRWithCode(w io.WriterAt, parts []PartitionSpec, diskSignature uint32, bootCode []byte) error {
+	if len(bootCode) > 440 {
+		return fmt.Errorf("MBR boot code too large (%d bytes, max 440)", len(bootCode))
+	}
 	if len(parts) > 4 {
 		return fmt.Errorf("MBR supports at most 4 partitions, got %d", len(parts))
 	}
@@ -254,6 +263,7 @@ func writeMBR(w io.WriterAt, parts []PartitionSpec, diskSignature uint32) error 
 		return err
 	}
 	mbr := make([]byte, 512)
+	copy(mbr, bootCode)
 	if diskSignature != 0 {
 		put32le(mbr, 0x1B8, diskSignature)
 		mbr[0x1BC] = 0x00

@@ -68,6 +68,7 @@ type IsoInfo struct {
 type imageBackend interface {
 	listFiles() ([]SourceFile, error)
 	openFile(f SourceFile) (io.ReadCloser, error)
+	openReaderAt(f SourceFile) (io.ReaderAt, error)
 	close() error
 }
 
@@ -88,6 +89,11 @@ func (s *Source) Info() IsoInfo { return s.info }
 
 func (s *Source) Open(f SourceFile) (io.ReadCloser, error) {
 	return s.backend.openFile(f)
+}
+
+// OpenReaderAt returns random access to a file's contents.
+func (s *Source) OpenReaderAt(f SourceFile) (io.ReaderAt, error) {
+	return s.backend.openReaderAt(f)
 }
 
 func (s *Source) Close() error {

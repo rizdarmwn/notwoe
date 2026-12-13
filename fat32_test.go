@@ -195,3 +195,49 @@ func TestFAT32RejectsHugeFile(t *testing.T) {
 		t.Fatalf("expected error for >4GiB file on FAT32")
 	}
 }
+
+func TestFat32ClusterSizeOverride(t *testing.T) {
+	files := planFilesFromMap(map[string][]byte{"a.txt": patternBytes(61, 100_000)})
+	plan, err := planFAT32(files, fat32Options{Label: "X", AllowSmall: true, SectorsPerCluster: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.sectorsPerCluster != 8 {
+		t.Errorf("sectorsPerCluster=%d want 8", plan.sectorsPerCluster)
+	}
+	for _, bad := range []uint32{3, 256, 6} {
+		if _, err := planFAT32(files, fat32Options{Label: "X", AllowSmall: true, SectorsPerCluster: bad}); err == nil {
+			t.Errorf("spc=%d: expected error", bad)
+		}
+	}
+	// Round-trip at the forced cluster size.
+	path := filepath.Join(t.TempDir(), "fat32spc.img")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := f.Truncate(int64(plan.requiredSectors) * 512); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFAT32(f, 0, plan.requiredSectors, plan, fat32Options{Label: "X", AllowSmall: true, SectorsPerCluster: 8}, nil); err != nil {
+		t.Fatal(err)
+	}
+	fr, err := openFAT32(f, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := fr.ListFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Size != 100_000 {
+		t.Fatalf("entries=%+v", entries)
+	}
+	rc, _ := fr.Open(entries[0])
+	got, _ := io.ReadAll(rc)
+	rc.Close()
+	if !bytes.Equal(got, patternBytes(61, 100_000)) {
+		t.Errorf("content mismatch at forced cluster size")
+	}
+}

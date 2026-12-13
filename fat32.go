@@ -12,9 +12,13 @@ import (
 )
 
 type fat32Options struct {
-	Label      string
-	VolumeID   uint32
-	AllowSmall bool // permit FAT32 volumes below the 65525-cluster spec minimum (tests)
+	Label             string
+	VolumeID          uint32
+	AllowSmall        bool   // permit FAT32 volumes below the 65525-cluster spec minimum (tests)
+	SectorsPerCluster uint32 // 0 = auto; else a power of two, 1..128
+	// BootCode, when set, is placed in the boot sector at offset 90 (after
+	// the BPB) in both the main and backup boot sectors (legacy BIOS boot).
+	BootCode []byte
 }
 
 type fatInfo struct {
@@ -238,10 +242,20 @@ func planFAT32(files []planFile, opts fat32Options) (*fat32Plan, error) {
 	assignShortNames(plan, root)
 	buildParentMap(plan, root)
 
-	// Choose sectors/cluster: smallest that keeps the cluster count sane.
+	// Choose sectors/cluster: an explicit request wins, otherwise the
+	// smallest that keeps the cluster count sane.
+	if opts.SectorsPerCluster != 0 {
+		v := opts.SectorsPerCluster
+		if v > 128 || (v&(v-1)) != 0 {
+			return nil, fmt.Errorf("invalid FAT32 sectors-per-cluster %d (want a power of two, 1-128)", v)
+		}
+	}
 	candidates := []uint32{1, 2, 4, 8, 16, 32, 64, 128}
 	spc := uint32(128)
 	var contentClusters uint32
+	if opts.SectorsPerCluster != 0 {
+		candidates = []uint32{opts.SectorsPerCluster}
+	}
 	for _, cand := range candidates {
 		plan.sectorsPerCluster = cand
 		plan.clusterBytes = int64(cand) * 512
@@ -334,7 +348,7 @@ func writeAllAt(w io.WriterAt, off int64, data []byte) error {
 	return err
 }
 
-func zeroFillAt(w io.WriterAt, off int64, n int64, progress func(int64)) error {
+func zeroFillAt(w io.WriterAt, off int64, n int64, progress func(int64) error) error {
 	buf := make([]byte, 1<<20)
 	for n > 0 {
 		chunk := min(int64(len(buf)), n)
@@ -344,14 +358,16 @@ func zeroFillAt(w io.WriterAt, off int64, n int64, progress func(int64)) error {
 		off += chunk
 		n -= chunk
 		if progress != nil {
-			progress(chunk)
+			if err := progress(chunk); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
 // writeFAT32 writes a complete FAT32 volume into the partition at offset.
-func writeFAT32(w io.WriterAt, partitionOffset int64, partitionSectors uint64, plan *fat32Plan, opts fat32Options, progress func(int64)) error {
+func writeFAT32(w io.WriterAt, partitionOffset int64, partitionSectors uint64, plan *fat32Plan, opts fat32Options, progress func(int64) error) error {
 	spc := plan.sectorsPerCluster
 	// Iterate FAT size / cluster count for the actual partition size.
 	fatSectors := uint64(1)
@@ -412,6 +428,12 @@ func writeFAT32(w io.WriterAt, partitionOffset int64, partitionSectors uint64, p
 	put32le(bs, 67, opts.VolumeID)
 	copy(bs[71:82], label11[:])
 	copy(bs[82:90], "FAT32   ")
+	if len(opts.BootCode) > 0 {
+		if len(opts.BootCode) > 420 {
+			return fmt.Errorf("FAT32 boot code too large (%d bytes, max 420)", len(opts.BootCode))
+		}
+		copy(bs[90:], opts.BootCode)
+	}
 	bs[510], bs[511] = 0x55, 0xAA
 
 	freeClusters := uint32(clusters) - plan.contentClusters
@@ -509,7 +531,10 @@ func writeFAT32(w io.WriterAt, partitionOffset int64, partitionSectors uint64, p
 				nw, ew := dst.Write(buf[:nr])
 				copied += int64(nw)
 				if progress != nil {
-					progress(int64(nw))
+					if perr := progress(int64(nw)); perr != nil {
+						rc.Close()
+						return perr
+					}
 				}
 				if ew != nil {
 					rc.Close()

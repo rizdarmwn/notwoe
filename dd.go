@@ -14,6 +14,10 @@ import (
 type DDOptions struct {
 	Verify   bool
 	Progress *ProgressReporter
+	// CheckIntegrity runs the destructive bad-block/flash-integrity check
+	// (see integrity.go) over the whole device before copying.
+	CheckIntegrity  bool
+	IntegrityPasses int // 0 = 1 pass, max 8
 }
 
 type DDResult struct {
@@ -21,6 +25,11 @@ type DDResult struct {
 	SourceSHA256 string
 	DeviceSHA256 string
 	Verified     bool
+	// IntegrityChecked reports that the pre-write flash integrity check ran
+	// (and passed, since a failure aborts the copy).
+	IntegrityChecked bool
+	IntegrityPasses  int
+	IntegrityBytes   int64
 }
 
 type hashReader struct {
@@ -33,6 +42,10 @@ type hashReader struct {
 func (hr *hashReader) Read(p []byte) (int, error) {
 	if hr.err != nil {
 		return 0, hr.err
+	}
+	if hr.prog.Cancelled() {
+		hr.err = ErrCancelled
+		return 0, ErrCancelled
 	}
 	n, err := hr.r.Read(p)
 	if n > 0 {
@@ -82,13 +95,27 @@ func WriteDDImage(srcPath string, dev *BlockDevice, opts DDOptions) (DDResult, e
 	if _, err := dev.file.Seek(0, io.SeekStart); err != nil {
 		return res, err
 	}
+	if _, err := normalizeIntegrityPasses(opts.IntegrityPasses); err != nil {
+		return res, err
+	}
 	prog := opts.Progress
 	if prog != nil {
 		verifyBytes := int64(0)
 		if opts.Verify {
 			verifyBytes = srcSize
 		}
-		prog.SetTotal(srcSize + verifyBytes)
+		prog.SetTotal(srcSize + verifyBytes + integrityWorkBytes(dev.Size(), opts.IntegrityPasses, opts.CheckIntegrity))
+	}
+	if opts.CheckIntegrity {
+		ires, ierr := maybeRunFlashIntegrityCheck(dev, true, opts.IntegrityPasses, prog)
+		res.IntegrityChecked = true
+		res.IntegrityPasses = ires.Passes
+		res.IntegrityBytes = ires.BytesChecked
+		if ierr != nil {
+			return res, fmt.Errorf("not writing image: %w", ierr)
+		}
+	}
+	if prog != nil {
 		prog.StartPhase("Writing image (DD)", srcSize)
 	}
 	h := sha256.New()
