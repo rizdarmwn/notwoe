@@ -214,6 +214,20 @@ func openAdvanced(t *testing.T, tt *ui.Tester) {
 	tt.Frame()
 }
 
+// scrollClick clicks name, scrolling down in steps until it becomes
+// clickable. Fixed scroll amounts tuned on one platform's font metrics
+// miss on another (CI runs Linux/macOS/Windows), so search instead.
+func scrollClick(t *testing.T, tt *ui.Tester, name string) {
+	t.Helper()
+	for i := 0; i < 48; i++ {
+		if err := tt.Click(name); err == nil {
+			return
+		}
+		tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 60)
+	}
+	t.Fatalf("scrollClick %q: never clickable (texts=%q)", name, tt.Texts())
+}
+
 func checkClean(t *testing.T, tt *ui.Tester) {
 	t.Helper()
 	if u := tt.Untracked(); len(u) > 0 {
@@ -464,9 +478,9 @@ func TestViewSmallWindowResponsive(t *testing.T) {
 	if !tt.HasText("Write ISOs to drives") {
 		t.Errorf("subtitle missing at small size; texts=%q", tt.Texts())
 	}
-	if !tt.HasText("Refresh") {
-		t.Errorf("refresh button missing; texts=%q", tt.Texts())
-	}
+	// The Refresh button exists only once the device list has loaded
+	// (before that the section shows its loading placeholder).
+	waitFor(t, tt, "refresh button after devices load", func() bool { return tt.HasText("Refresh") })
 	if err := tt.Click("Image"); err != nil {
 		t.Fatal(err)
 	}
@@ -524,10 +538,7 @@ func TestViewFAT32DataSelection(t *testing.T) {
 		t.Fatalf("dataFormatIdx=%d want exFAT default (0)", a.dataFormatIdx.Peek())
 	}
 	openAdvanced(t, tt)
-	tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 150)
-	if err := tt.Click("FAT32"); err != nil {
-		t.Fatalf("choose FAT32 data format: %v (texts=%q)", err, tt.Texts())
-	}
+	scrollClick(t, tt, "FAT32")
 	waitFor(t, tt, "FAT32 selected without size warning", func() bool {
 		return a.dataFormatIdx.Peek() == 1 && !tt.HasText("cannot store files over 4 GiB")
 	})
@@ -863,10 +874,7 @@ func TestViewInvalidESPSizeShowsError(t *testing.T) {
 	waitFor(t, tt, "windows auto-selected", func() bool { return tt.HasText("Automatic: Windows mode") })
 	waitFor(t, tt, "device auto-selected", func() bool { return a.devicePath.Peek() == devicePath })
 	openAdvanced(t, tt)
-	tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 260)
-	if err := tt.Click("ESP size"); err != nil {
-		t.Fatalf("focus ESP size: %v (texts=%q)", err, tt.Texts())
-	}
+	scrollClick(t, tt, "ESP size")
 	tt.Type("abc")
 	if err := tt.Click("Write…"); err != nil {
 		t.Fatalf("click write: %v (texts=%q)", err, tt.Texts())
@@ -983,10 +991,7 @@ func TestViewInvalidClusterSizeShowsError(t *testing.T) {
 	waitFor(t, tt, "windows auto-selected", func() bool { return tt.HasText("Automatic: Windows mode") })
 	waitFor(t, tt, "device auto-selected", func() bool { return a.devicePath.Peek() == devicePath })
 	openAdvanced(t, tt)
-	tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 360)
-	if err := tt.Click("ESP cluster size"); err != nil {
-		t.Fatalf("focus ESP cluster size: %v (texts=%q)", err, tt.Texts())
-	}
+	scrollClick(t, tt, "ESP cluster size")
 	tt.Type("1000")
 	if err := tt.Click("Write…"); err != nil {
 		t.Fatalf("click write: %v (texts=%q)", err, tt.Texts())
@@ -1162,10 +1167,7 @@ func TestViewSingleFAT32Write(t *testing.T) {
 		return tt.HasText("Automatic: Windows mode") && a.devicePath.Peek() == devicePath
 	})
 	openAdvanced(t, tt)
-	tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 150)
-	if err := tt.Click("Single FAT32"); err != nil {
-		t.Fatalf("click Single FAT32: %v (texts=%q)", err, tt.Texts())
-	}
+	scrollClick(t, tt, "Single FAT32")
 	if a.dataFormatIdx.Peek() != 2 {
 		t.Fatalf("dataFormatIdx=%d want 2 (Single FAT32)", a.dataFormatIdx.Peek())
 	}
@@ -1215,10 +1217,7 @@ func TestViewLegacyBIOSWrite(t *testing.T) {
 		return tt.HasText("Automatic: Windows mode") && a.devicePath.Peek() == devicePath
 	})
 	openAdvanced(t, tt)
-	tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 60)
-	if err := tt.Click("Legacy BIOS"); err != nil {
-		t.Fatalf("click Legacy BIOS: %v (texts=%q)", err, tt.Texts())
-	}
+	scrollClick(t, tt, "Legacy BIOS")
 	if a.bootIdx.Peek() != 1 || a.partStyleIdx.Peek() != 1 {
 		t.Fatalf("bootIdx=%d partStyleIdx=%d want legacy+MBR (1,1)", a.bootIdx.Peek(), a.partStyleIdx.Peek())
 	}
@@ -1418,10 +1417,7 @@ func TestViewWriteWithFlashCheckCheckbox(t *testing.T) {
 		return tt.HasText("Automatic: Windows mode") && a.devicePath.Peek() == devicePath
 	})
 	openAdvanced(t, tt)
-	tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 660)
-	if err := tt.Click("Bad-block / flash integrity check before writing (slow)"); err != nil {
-		t.Fatalf("click flash checkbox: %v (texts=%q)", err, tt.Texts())
-	}
+	scrollClick(t, tt, "Bad-block / flash integrity check before writing (slow)")
 	if !a.checkFlash.Peek() {
 		t.Fatalf("checkFlash signal not set by checkbox click")
 	}
@@ -1634,10 +1630,7 @@ func TestViewEditedSizesSurviveImageReload(t *testing.T) {
 
 	// Edit the ESP size, then load another image: the edit stands.
 	openAdvanced(t, tt)
-	tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 260)
-	if err := tt.Click("ESP size"); err != nil {
-		t.Fatalf("focus ESP size: %v (texts=%q)", err, tt.Texts())
-	}
+	scrollClick(t, tt, "ESP size")
 	tt.Type("512MiB")
 	edited := a.espSize.Peek()
 	if edited == "256MiB" || edited == "" {
@@ -1843,10 +1836,7 @@ func TestViewSizeFieldErrorAndFocus(t *testing.T) {
 	waitFor(t, tt, "windows auto-selected", func() bool { return tt.HasText("Automatic: Windows mode") })
 	waitFor(t, tt, "device auto-selected", func() bool { return a.devicePath.Peek() == devicePath })
 	openAdvanced(t, tt)
-	tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 260)
-	if err := tt.Click("ESP size"); err != nil {
-		t.Fatalf("focus ESP size: %v (texts=%q)", err, tt.Texts())
-	}
+	scrollClick(t, tt, "ESP size")
 	tt.Type("abc")
 	if err := tt.Click("Write…"); err != nil {
 		t.Fatalf("click write: %v (texts=%q)", err, tt.Texts())
