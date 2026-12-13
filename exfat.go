@@ -2,7 +2,7 @@ package notwoe
 
 // exFAT formatter/writer for the Windows-mode data partition. Files and
 // directories are allocated as single contiguous extents (NoFatChain), the
-// layout Rufus-style tools also rely on for fast sequential writes. FAT
+// layout used for fast sequential writes. FAT
 // chains are emitted for the system areas (allocation bitmap, up-case table,
 // root directory) whose directory entries carry no NoFatChain flag.
 

@@ -1,6 +1,6 @@
 package notwoe
 
-// Windows mode (Rufus "standard installation" style):
+// Windows mode (standard installation layout):
 //   - Partition 1: FAT32 EFI System Partition with the UEFI/BIOS boot files
 //     extracted from the ISO (efi/, boot/, bootmgr*, sources/boot.wim).
 //   - Partition 2: exFAT data partition with the full ISO contents

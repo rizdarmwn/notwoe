@@ -317,7 +317,7 @@ func detectWindows(files []SourceFile) WindowsInfo {
 }
 
 // espFilesForWindows selects the files that belong on the FAT32 ESP in
-// Windows mode (Rufus-style): the whole EFI tree, boot tree, boot manager,
+// Windows mode (standard partitioned layout): the whole EFI tree, boot tree, boot manager,
 // and sources/boot.wim (+ boot.sdi). Parent directories are included.
 func espFilesForWindows(files []SourceFile) []SourceFile {
 	want := make(map[string]bool) // lower paths of dirs needed

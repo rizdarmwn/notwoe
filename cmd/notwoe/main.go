@@ -6,16 +6,16 @@ import (
 	"os"
 )
 
-// notwoe — cross-platform Rufus-like ISO writer (CLI).
+// notwoe — cross-platform ISO writer (CLI).
 //
 // Modes:
 //   dd      raw sector copy (like Caligula), with SHA-256 verification
-//   windows Rufus-style: GPT/MBR + FAT32 EFI system partition + exFAT data
+//   windows partitioned: GPT/MBR + FAT32 EFI system partition + exFAT data
 //           partition containing the full Windows installation image
 
 var version = "dev"
 
-const usageText = `notwoe - Rufus-like ISO writer (cross-platform, CLI)
+const usageText = `notwoe - ISO writer (cross-platform, CLI)
 
 Usage:
   notwoe <command> [flags]
@@ -32,7 +32,7 @@ Write flags:
   --mode auto|dd|windows
                         auto (default): windows mode for Windows install
                         ISOs, DD otherwise. dd = raw copy. windows =
-                        Rufus-style partitioned USB (UEFI).
+                        partitioned USB (UEFI).
   --partition-style gpt|mbr
                         Partition table for windows mode (default gpt)
   --label <text>       Volume label (default: from ISO volume id)
