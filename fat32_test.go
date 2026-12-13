@@ -1,4 +1,4 @@
-package main
+package notwoe
 
 import (
 	"bytes"
@@ -22,7 +22,6 @@ func patternBytes(seed int64, n int) []byte {
 func planFilesFromMap(m map[string][]byte) []planFile {
 	var out []planFile
 	for p, data := range m {
-		data := data
 		out = append(out, planFile{
 			Path: p, Size: int64(len(data)), ModTime: time.Date(2024, 5, 4, 3, 2, 0, 0, time.UTC),
 			Open: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil },

@@ -1,4 +1,4 @@
-package main
+package notwoe
 
 // DD mode: raw byte-for-byte image copy (Caligula-style) with SHA-256
 // verification. Works with any image (ISO9660, UDF, raw .img, ...).
@@ -11,12 +11,12 @@ import (
 	"os"
 )
 
-type ddOptions struct {
+type DDOptions struct {
 	Verify   bool
-	Progress *progressReporter
+	Progress *ProgressReporter
 }
 
-type ddResult struct {
+type DDResult struct {
 	BytesWritten int64
 	SourceSHA256 string
 	DeviceSHA256 string
@@ -26,7 +26,7 @@ type ddResult struct {
 type hashReader struct {
 	r    io.Reader
 	h    io.Writer
-	prog *progressReporter
+	prog *ProgressReporter
 	err  error
 }
 
@@ -54,9 +54,9 @@ func sourceFileSize(f *os.File, info os.FileInfo) (int64, error) {
 	return determineDeviceSize(f, false)
 }
 
-// writeDDImage copies the whole source image to the start of dev.
-func writeDDImage(srcPath string, dev *blockDevice, opts ddOptions) (ddResult, error) {
-	var res ddResult
+// WriteDDImage copies the whole source image to the start of dev.
+func WriteDDImage(srcPath string, dev *BlockDevice, opts DDOptions) (DDResult, error) {
+	var res DDResult
 	src, err := os.Open(srcPath)
 	if err != nil {
 		return res, err
@@ -74,7 +74,7 @@ func writeDDImage(srcPath string, dev *blockDevice, opts ddOptions) (ddResult, e
 		return res, fmt.Errorf("invalid source size %d", srcSize)
 	}
 	if !dev.isRegular && srcSize > dev.Size() {
-		return res, fmt.Errorf("image (%s) is larger than device %s (%s)", formatBytes(srcSize), dev.path, formatBytes(dev.Size()))
+		return res, fmt.Errorf("image (%s) is larger than device %s (%s)", FormatBytes(srcSize), dev.path, FormatBytes(dev.Size()))
 	}
 	if _, err := src.Seek(0, io.SeekStart); err != nil {
 		return res, err

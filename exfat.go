@@ -1,4 +1,4 @@
-package main
+package notwoe
 
 // exFAT formatter/writer for the Windows-mode data partition. Files and
 // directories are allocated as single contiguous extents (NoFatChain), the
@@ -135,7 +135,7 @@ func planEXFAT(files []planFile, opts exfatOptions) (*exfatPlan, error) {
 	// Iterate required volume size: bitmap size depends on cluster count.
 	spc := plan.clusterSize / 512
 	totalClusters := content + plan.upcaseClusters + 1
-	for iter := 0; iter < 32; iter++ {
+	for range 32 {
 		bitmapBytes := (int64(totalClusters) + 7) / 8
 		bitmapClusters := uint32(ceilDivInt64(bitmapBytes, int64(plan.clusterSize)))
 		bitmapClusters = max(bitmapClusters, 1)
@@ -240,7 +240,7 @@ func writeEXFAT(w io.WriterAt, partitionOffset int64, partitionSectors uint64, p
 	// Layout iteration for actual partition size.
 	fatSectors := uint64(1)
 	var heapOffsetSeq, clusterCount uint64
-	for iter := 0; iter < 16; iter++ {
+	for range 16 {
 		heapOffsetSeq = alignUpUint64(24+fatSectors, uint64(spc))
 		if partitionSectors <= heapOffsetSeq {
 			return fmt.Errorf("exFAT partition too small (%d sectors)", partitionSectors)
@@ -322,15 +322,15 @@ func writeEXFAT(w io.WriterAt, partitionOffset int64, partitionSectors uint64, p
 	}
 	// Boot checksum over sectors 0..10, skipping bytes 106,107,112 of sector 0.
 	var bootCS uint32
-	for s := 0; s < 11; s++ {
-		for i := 0; i < 512; i++ {
+	for s := range 11 {
+		for i := range 512 {
 			if s == 0 && (i == 106 || i == 107 || i == 112) {
 				continue
 			}
 			bootCS = (bootCS>>1 | bootCS<<31) + uint32(boot[s*512+i])
 		}
 	}
-	for i := 0; i < 128; i++ {
+	for i := range 128 {
 		put32le(boot, 11*512+i*4, bootCS)
 	}
 	if err := writeAllAt(w, partitionOffset, boot); err != nil {
@@ -345,7 +345,7 @@ func writeEXFAT(w io.WriterAt, partitionOffset int64, partitionSectors uint64, p
 	fat[0] = 0xFFFFFFF8
 	fat[1] = 0xFFFFFFFF
 	setChain := func(start, count uint32) {
-		for i := uint32(0); i < count; i++ {
+		for i := range count {
 			c := start + i
 			if i+1 < count {
 				fat[c] = c + 1
@@ -564,13 +564,13 @@ func (plan *exfatPlan) buildEXFATEntrySet(child *planNode) ([]byte, error) {
 	put64le(s, 24, size)
 
 	// Name entries.
-	for chunk := 0; chunk < nameChunks; chunk++ {
+	for chunk := range nameChunks {
 		ne := set[(2+chunk)*32 : (3+chunk)*32]
 		ne[0] = 0xC1
 		if chunk == nameChunks-1 {
 			ne[1] = 0x01 // last name entry
 		}
-		for j := 0; j < 15; j++ {
+		for j := range 15 {
 			p := chunk*15 + j
 			if p < len(units) {
 				put16le(ne, 2+j*2, units[p])

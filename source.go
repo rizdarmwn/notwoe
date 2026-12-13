@@ -1,4 +1,4 @@
-package main
+package notwoe
 
 import (
 	"fmt"
@@ -20,7 +20,7 @@ type SourceFile struct {
 	ref     any
 }
 
-type elToritoEntry struct {
+type ElToritoEntry struct {
 	PlatformID  byte
 	Bootable    bool
 	MediaType   byte
@@ -31,12 +31,12 @@ type elToritoEntry struct {
 	IsDefault   bool
 }
 
-type elToritoInfo struct {
+type ElToritoInfo struct {
 	CatalogLBA uint32
-	Entries    []elToritoEntry
+	Entries    []ElToritoEntry
 }
 
-type windowsInfo struct {
+type WindowsInfo struct {
 	IsWindows       bool
 	InstallImage    string
 	InstallImageSz  int64
@@ -48,7 +48,7 @@ type windowsInfo struct {
 	LegacyBootFiles []string
 }
 
-type isoInfo struct {
+type IsoInfo struct {
 	ImagePath    string        `json:"image_path"`
 	ImageSize    int64         `json:"image_size_bytes"`
 	VolumeID     string        `json:"volume_id,omitempty"`
@@ -59,8 +59,8 @@ type isoInfo struct {
 	HasJoliet    bool          `json:"has_joliet"`
 	HasRockRidge bool          `json:"has_rock_ridge"`
 	UsedUDF      bool          `json:"used_udf_for_files"`
-	ElTorito     *elToritoInfo `json:"el_torito,omitempty"`
-	Windows      windowsInfo   `json:"windows"`
+	ElTorito     *ElToritoInfo `json:"el_torito,omitempty"`
+	Windows      WindowsInfo   `json:"windows"`
 	FileCount    int           `json:"file_count"`
 	DirCount     int           `json:"dir_count"`
 }
@@ -72,21 +72,25 @@ type imageBackend interface {
 }
 
 // source wraps the chosen backend (UDF preferred, ISO9660/Joliet fallback).
-type source struct {
+type Source struct {
 	f       *os.File
 	backend imageBackend
-	info    isoInfo
+	info    IsoInfo
 	files   []SourceFile
 	byLower map[string]int // lower path -> index in files
 }
 
-func (s *source) Files() []SourceFile { return s.files }
+func (s *Source) Files() []SourceFile { return s.files }
 
-func (s *source) Open(f SourceFile) (io.ReadCloser, error) {
+// Info returns the parsed image metadata (format, volume, El Torito,
+// Windows detection, file counts).
+func (s *Source) Info() IsoInfo { return s.info }
+
+func (s *Source) Open(f SourceFile) (io.ReadCloser, error) {
 	return s.backend.openFile(f)
 }
 
-func (s *source) Close() error {
+func (s *Source) Close() error {
 	var err error
 	if s.backend != nil {
 		err = s.backend.close()
@@ -100,7 +104,7 @@ func (s *source) Close() error {
 }
 
 // FindFile looks up a file by slash path, case-insensitively.
-func (s *source) FindFile(p string) (SourceFile, bool) {
+func (s *Source) FindFile(p string) (SourceFile, bool) {
 	idx, ok := s.byLower[strings.ToLower(normalizeSlashPath(p))]
 	if !ok {
 		return SourceFile{}, false
@@ -118,10 +122,22 @@ func normalizeSlashPath(p string) string {
 	return strings.TrimPrefix(clean, "/")
 }
 
-// openSource opens an ISO/UDF image file and chooses the best backend:
-// UDF exact filenames win when present and parseable; otherwise ISO9660
-// (Joliet / Rock Ridge names) is used.
-func openSource(imagePath string) (*source, error) {
+// preferISOOverUDF reports whether the ISO9660 listing should be chosen
+// over the UDF listing. UDF normally wins (exact filenames), but a partial
+// UDF walk that misses the Windows install image must not hide a complete
+// ISO/Joliet listing that detects Windows media.
+func preferISOOverUDF(udfFiles, isoFiles []SourceFile) bool {
+	if len(udfFiles) == 0 {
+		return true
+	}
+	return detectWindows(isoFiles).IsWindows && !detectWindows(udfFiles).IsWindows
+}
+
+// OpenSource opens an ISO/UDF image file and chooses the best backend.
+// Both listings are computed when both backends parse; UDF exact filenames
+// win unless the ISO/Joliet listing detects Windows media that the UDF
+// listing missed (see preferISOOverUDF).
+func OpenSource(imagePath string) (*Source, error) {
 	f, err := os.Open(imagePath)
 	if err != nil {
 		return nil, err
@@ -131,7 +147,7 @@ func openSource(imagePath string) (*source, error) {
 		f.Close()
 		return nil, err
 	}
-	info := isoInfo{ImagePath: imagePath, ImageSize: st.Size()}
+	info := IsoInfo{ImagePath: imagePath, ImageSize: st.Size()}
 
 	var iso *isoBackend
 	isoInfoParsed, isoErr := tryISO(f)
@@ -144,26 +160,42 @@ func openSource(imagePath string) (*source, error) {
 	}
 
 	udfb, udfErr := tryUDF(f)
-	if udfErr == nil && udfb != nil {
-		files, err := udfb.listFiles()
-		if err == nil && len(files) > 0 {
-			info.HasUDF = true
-			info.UsedUDF = true
-			if info.VolumeID == "" {
-				info.VolumeID = udfb.info.VolumeID
-			}
-			if iso != nil {
-				info.Format = "UDF + ISO9660 bridge (files read via UDF)"
-			} else {
-				info.Format = "UDF"
-			}
-			// The ISO backend shares f and is not closed separately; the
-			// returned source owns the file.
-			return finishSource(f, udfb, info, files), nil
-		}
-	}
+	var udfFiles []SourceFile
+	udfOK := false
 	if udfErr == nil && udfb != nil {
 		info.HasUDF = true
+		if files, err := udfb.listFiles(); err == nil && len(files) > 0 {
+			udfFiles, udfOK = files, true
+		}
+	}
+
+	var isoFiles []SourceFile
+	isoOK := false
+	if iso != nil {
+		files, err := iso.listFiles()
+		if err != nil {
+			if !udfOK {
+				f.Close()
+				return nil, err
+			}
+		} else {
+			isoFiles, isoOK = files, true
+		}
+	}
+
+	if udfOK && !(isoOK && preferISOOverUDF(udfFiles, isoFiles)) {
+		info.UsedUDF = true
+		if info.VolumeID == "" {
+			info.VolumeID = udfb.info.VolumeID
+		}
+		if iso != nil {
+			info.Format = "UDF + ISO9660 bridge (files read via UDF)"
+		} else {
+			info.Format = "UDF"
+		}
+		// The ISO backend shares f and is not closed separately; the
+		// returned source owns the file.
+		return finishSource(f, udfb, info, udfFiles), nil
 	}
 
 	if iso == nil {
@@ -173,11 +205,7 @@ func openSource(imagePath string) (*source, error) {
 		}
 		return nil, fmt.Errorf("cannot read %s as ISO9660/UDF image", imagePath)
 	}
-	files, err := iso.listFiles()
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
+	files := isoFiles
 	if files == nil {
 		files = []SourceFile{}
 	}
@@ -197,7 +225,7 @@ func openSource(imagePath string) (*source, error) {
 	return finishSource(f, iso, info, files), nil
 }
 
-func mergeISOInfo(dst isoInfo, src isoInfo) isoInfo {
+func mergeISOInfo(dst IsoInfo, src IsoInfo) IsoInfo {
 	dst.VolumeID = src.VolumeID
 	dst.SystemID = src.SystemID
 	dst.Publisher = src.Publisher
@@ -207,7 +235,7 @@ func mergeISOInfo(dst isoInfo, src isoInfo) isoInfo {
 	return dst
 }
 
-func finishSource(f *os.File, b imageBackend, info isoInfo, files []SourceFile) *source {
+func finishSource(f *os.File, b imageBackend, info IsoInfo, files []SourceFile) *Source {
 	sort.SliceStable(files, func(i, j int) bool {
 		return strings.ToLower(files[i].Path) < strings.ToLower(files[j].Path)
 	})
@@ -226,12 +254,12 @@ func finishSource(f *os.File, b imageBackend, info isoInfo, files []SourceFile) 
 			info.FileCount++
 		}
 	}
-	return &source{f: f, backend: b, info: info, files: files, byLower: byLower}
+	return &Source{f: f, backend: b, info: info, files: files, byLower: byLower}
 }
 
 // detectWindows inspects a file list for a Windows installation image.
-func detectWindows(files []SourceFile) windowsInfo {
-	var w windowsInfo
+func detectWindows(files []SourceFile) WindowsInfo {
+	var w WindowsInfo
 	lower := make(map[string]SourceFile, len(files))
 	for _, sf := range files {
 		lower[strings.ToLower(sf.Path)] = sf

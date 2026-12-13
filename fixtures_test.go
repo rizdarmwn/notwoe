@@ -1,4 +1,4 @@
-package main
+package notwoe
 
 import (
 	"crypto/sha256"
@@ -58,12 +58,12 @@ func TestRealFixtures(t *testing.T) {
 			t.Logf("  iso listFiles err=%v n=%d", lerr, len(files))
 		}
 		f.Close()
-		src, err := openSource(path)
+		src, err := OpenSource(path)
 		if err != nil {
-			t.Logf("%s: openSource err=%v", e.Name(), err)
+			t.Logf("%s: OpenSource err=%v", e.Name(), err)
 			continue
 		}
-		t.Logf("%s: openSource format=%q usedUDF=%v hasUDF=%v files=%d", e.Name(), src.info.Format, src.info.UsedUDF, src.info.HasUDF, len(src.Files()))
+		t.Logf("%s: OpenSource format=%q usedUDF=%v hasUDF=%v files=%d", e.Name(), src.info.Format, src.info.UsedUDF, src.info.HasUDF, len(src.Files()))
 		for _, sf := range src.Files() {
 			t.Logf("    final: %s (%d dir=%v)", sf.Path, sf.Size, sf.IsDir)
 			if !sf.IsDir {

@@ -1,9 +1,10 @@
-package main
+package notwoe
 
 import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"github.com/rizdarmwn/notwoe/internal/testimage"
 	"io"
 	"math/rand"
 	"os"
@@ -21,7 +22,7 @@ func writeTempImage(t *testing.T, name string, data []byte) string {
 	return p
 }
 
-func hashSourceFile(t *testing.T, src *source, sf SourceFile) string {
+func hashSourceFile(t *testing.T, src *Source, sf SourceFile) string {
 	t.Helper()
 	rc, err := src.Open(sf)
 	if err != nil {
@@ -42,17 +43,17 @@ func shaHex(b []byte) string {
 
 func TestISO9660Primary(t *testing.T) {
 	big := bytes.Repeat([]byte("ABCD"), 3000) // 12000 bytes, multi-extent below
-	files := []isoTestFile{
+	files := []testimage.File{
 		{Path: "HELLO.TXT", Data: []byte("hello iso\n")},
 		{Path: "SUBDIR/NESTED.TXT", Data: []byte("nested!")},
 		{Path: "SUBDIR/BIG.BIN", Chunks: [][]byte{big[:5000], big[5000:]}},
 		{Path: "EMPTY.TXT", Data: []byte{}},
 	}
-	img := buildISO(t, files, "TESTVOL", false, false)
+	img := testimage.Build(files, "TESTVOL", false, false)
 	p := writeTempImage(t, "test.iso", img)
-	src, err := openSource(p)
+	src, err := OpenSource(p)
 	if err != nil {
-		t.Fatalf("openSource: %v", err)
+		t.Fatalf("OpenSource: %v", err)
 	}
 	defer src.Close()
 	if src.info.VolumeID != "TESTVOL" {
@@ -82,15 +83,15 @@ func TestISO9660Primary(t *testing.T) {
 }
 
 func TestISO9660JolietNames(t *testing.T) {
-	files := []isoTestFile{
+	files := []testimage.File{
 		{Path: "long file name.txt", Data: []byte("spaces")},
 		{Path: "MiXeD CaSe Dir/Inner File.bin", Data: []byte{1, 2, 3}},
 	}
-	img := buildISO(t, files, "JOLVOL", true, false)
+	img := testimage.Build(files, "JOLVOL", true, false)
 	p := writeTempImage(t, "joliet.iso", img)
-	src, err := openSource(p)
+	src, err := OpenSource(p)
 	if err != nil {
-		t.Fatalf("openSource: %v", err)
+		t.Fatalf("OpenSource: %v", err)
 	}
 	defer src.Close()
 	if !src.info.HasJoliet {
@@ -110,14 +111,14 @@ func TestISO9660JolietNames(t *testing.T) {
 }
 
 func TestISO9660ElTorito(t *testing.T) {
-	files := []isoTestFile{
+	files := []testimage.File{
 		{Path: "efi/boot/bootx64.efi", Data: bytes.Repeat([]byte{0xAA}, 8192)},
 	}
-	img := buildISO(t, files, "ELTOR", false, true)
+	img := testimage.Build(files, "ELTOR", false, true)
 	p := writeTempImage(t, "elt.iso", img)
-	src, err := openSource(p)
+	src, err := OpenSource(p)
 	if err != nil {
-		t.Fatalf("openSource: %v", err)
+		t.Fatalf("OpenSource: %v", err)
 	}
 	defer src.Close()
 	et := src.info.ElTorito
@@ -142,7 +143,7 @@ func TestISO9660ElTorito(t *testing.T) {
 }
 
 func TestISO9660MalformedNoPanic(t *testing.T) {
-	valid := buildISO(t, []isoTestFile{{Path: "A.TXT", Data: []byte("x")}}, "BADVOL", true, true)
+	valid := testimage.Build([]testimage.File{{Path: "A.TXT", Data: []byte("x")}}, "BADVOL", true, true)
 
 	cases := map[string][]byte{
 		"empty":     {},
@@ -156,7 +157,7 @@ func TestISO9660MalformedNoPanic(t *testing.T) {
 	}
 	for name, data := range cases {
 		p := writeTempImage(t, name+".iso", data)
-		src, err := openSource(p)
+		src, err := OpenSource(p)
 		if err == nil {
 			src.Close()
 			t.Errorf("%s: expected error, got success", name)
@@ -165,13 +166,13 @@ func TestISO9660MalformedNoPanic(t *testing.T) {
 
 	// Random mutations must never panic (errors are acceptable).
 	rng := rand.New(rand.NewSource(42))
-	for i := 0; i < 300; i++ {
+	for range 300 {
 		b := append([]byte(nil), valid...)
-		for j := 0; j < 12; j++ {
+		for range 12 {
 			b[rng.Intn(len(b))] = byte(rng.Intn(256))
 		}
 		p := writeTempImage(t, "fuzz.iso", b)
-		src, err := openSource(p)
+		src, err := OpenSource(p)
 		if err != nil {
 			continue
 		}
@@ -194,7 +195,7 @@ func TestISO9660MalformedNoPanic(t *testing.T) {
 
 func TestOpenSourceRejectsTextFile(t *testing.T) {
 	p := writeTempImage(t, "notiso.iso", []byte(strings.Repeat("not an iso ", 10000)))
-	if _, err := openSource(p); err == nil {
+	if _, err := OpenSource(p); err == nil {
 		t.Fatalf("expected error for text file")
 	}
 }

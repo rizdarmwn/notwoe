@@ -1,6 +1,6 @@
 //go:build darwin
 
-package main
+package notwoe
 
 import (
 	"bytes"
@@ -24,7 +24,7 @@ const (
 
 var diskWholeRe = regexp.MustCompile(`^disk\d+$`)
 
-func listDevicesPlatform() ([]deviceInfo, error) {
+func ListDevices() ([]DeviceInfo, error) {
 	names := diskIdentifiersFromList()
 	if len(names) == 0 {
 		// Fallback: scan /dev for whole disks.
@@ -39,13 +39,13 @@ func listDevicesPlatform() ([]deviceInfo, error) {
 		}
 		sort.Strings(names)
 	}
-	var out []deviceInfo
+	var out []DeviceInfo
 	for _, id := range names {
 		path := "/dev/" + id
 		if _, err := os.Stat("/dev/r" + id); err == nil {
 			path = "/dev/r" + id
 		}
-		info := deviceInfo{Name: id, Path: path}
+		info := DeviceInfo{Name: id, Path: path}
 		if props, err := diskutilInfo(id); err == nil {
 			if v, ok := props["Size"].(int64); ok {
 				info.Size = v
@@ -72,7 +72,7 @@ func diskIdentifiersFromList() []string {
 		return nil
 	}
 	var names []string
-	for _, line := range strings.Split(string(out), "\n") {
+	for line := range strings.SplitSeq(string(out), "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "/dev/") {
 			fields := strings.Fields(line)
@@ -272,7 +272,7 @@ func deviceMounts(_ string) ([]mountInfo, error) {
 
 func parseDarwinMount(text string) []mountInfo {
 	var mounts []mountInfo
-	for _, line := range strings.Split(text, "\n") {
+	for line := range strings.SplitSeq(text, "\n") {
 		// "/dev/disk4s1 on /Volumes/USB (exfat, local, nodev...)"
 		srcPart, rest, ok := strings.Cut(line, " on ")
 		if !ok || srcPart == "" {

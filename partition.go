@@ -1,4 +1,4 @@
-package main
+package notwoe
 
 // GPT and MBR partition table writers/readers (512-byte sectors), stdlib only.
 
@@ -16,11 +16,11 @@ const (
 	sectorSizeBytes = 512
 )
 
-type partitionSpec struct {
+type PartitionSpec struct {
 	Number      int // GPT entry index (1-based) / MBR slot (1-4)
 	Name        string
-	TypeGUID    guid
-	UniqueGUID  guid
+	TypeGUID    GUID
+	UniqueGUID  GUID
 	TypeByte    byte // MBR type
 	Bootable    bool
 	StartSector uint64
@@ -28,20 +28,20 @@ type partitionSpec struct {
 	Attributes  uint64
 }
 
-func (p partitionSpec) endSector() uint64 { // inclusive
+func (p PartitionSpec) endSector() uint64 { // inclusive
 	if p.SectorCount == 0 {
 		return p.StartSector
 	}
 	return p.StartSector + p.SectorCount - 1
 }
 
-func validatePartitions(parts []partitionSpec, totalSectors uint64) error {
+func validatePartitions(parts []PartitionSpec, totalSectors uint64) error {
 	if len(parts) == 0 {
 		return fmt.Errorf("no partitions")
 	}
-	sorted := make([]partitionSpec, len(parts))
+	sorted := make([]PartitionSpec, len(parts))
 	copy(sorted, parts)
-	for i := 0; i < len(sorted); i++ {
+	for i := range len(sorted) {
 		for j := i + 1; j < len(sorted); j++ {
 			if sorted[j].StartSector < sorted[i].StartSector {
 				sorted[i], sorted[j] = sorted[j], sorted[i]
@@ -81,7 +81,7 @@ func readSectors(r io.ReaderAt, startSector uint64, n int) ([]byte, error) {
 
 // writeGPT writes a protective MBR, primary header+entries at LBA1..33 and
 // backup entries+header at the end of the disk.
-func writeGPT(w io.WriterAt, totalSectors uint64, diskGUID guid, parts []partitionSpec) error {
+func writeGPT(w io.WriterAt, totalSectors uint64, diskGUID GUID, parts []PartitionSpec) error {
 	if totalSectors < 34+33 {
 		return fmt.Errorf("disk too small for GPT (%d sectors)", totalSectors)
 	}
@@ -166,9 +166,9 @@ func writeGPT(w io.WriterAt, totalSectors uint64, diskGUID guid, parts []partiti
 	return nil
 }
 
-// readGPT parses the primary GPT. It validates header and entries CRCs.
-func readGPT(r io.ReaderAt, totalSectors uint64) ([]partitionSpec, guid, error) {
-	var zero guid
+// ReadGPT parses the primary GPT. It validates header and entries CRCs.
+func ReadGPT(r io.ReaderAt, totalSectors uint64) ([]PartitionSpec, GUID, error) {
+	var zero GUID
 	hdr, err := readSectors(r, 1, 1)
 	if err != nil {
 		return nil, zero, fmt.Errorf("reading GPT header: %w", err)
@@ -212,12 +212,12 @@ func readGPT(r io.ReaderAt, totalSectors uint64) ([]partitionSpec, guid, error) 
 	if crc32.ChecksumIEEE(raw) != entriesCRC {
 		return nil, zero, fmt.Errorf("GPT entries CRC mismatch")
 	}
-	var diskGUID guid
+	var diskGUID GUID
 	copy(diskGUID[:], hdr[56:72])
-	var parts []partitionSpec
-	for i := 0; i < numEntries; i++ {
+	var parts []PartitionSpec
+	for i := range numEntries {
 		base := i * entrySize
-		var p partitionSpec
+		var p PartitionSpec
 		copy(p.TypeGUID[:], raw[base:base+16])
 		if p.TypeGUID == zero {
 			continue
@@ -231,7 +231,7 @@ func readGPT(r io.ReaderAt, totalSectors uint64) ([]partitionSpec, guid, error) 
 		}
 		p.Attributes = u64le(raw, base+48)
 		nameUnits := make([]uint16, 36)
-		for j := 0; j < 36; j++ {
+		for j := range 36 {
 			nameUnits[j] = u16le(raw, base+56+j*2)
 		}
 		end := 0
@@ -246,7 +246,7 @@ func readGPT(r io.ReaderAt, totalSectors uint64) ([]partitionSpec, guid, error) 
 
 // writeMBR writes up to 4 MBR partitions (type bytes, boot flag). Disks over
 // 2TiB cannot be represented; callers must check.
-func writeMBR(w io.WriterAt, parts []partitionSpec, diskSignature uint32) error {
+func writeMBR(w io.WriterAt, parts []PartitionSpec, diskSignature uint32) error {
 	if len(parts) > 4 {
 		return fmt.Errorf("MBR supports at most 4 partitions, got %d", len(parts))
 	}
@@ -282,7 +282,7 @@ func writeMBR(w io.WriterAt, parts []partitionSpec, diskSignature uint32) error 
 	return nil
 }
 
-func readMBR(r io.ReaderAt) ([]partitionSpec, error) {
+func ReadMBR(r io.ReaderAt) ([]PartitionSpec, error) {
 	mbr, err := readSectors(r, 0, 1)
 	if err != nil {
 		return nil, err
@@ -294,15 +294,15 @@ func readMBR(r io.ReaderAt) ([]partitionSpec, error) {
 	if mbr[0x1BE+4] == 0xEE {
 		return nil, fmt.Errorf("protective MBR (GPT disk)")
 	}
-	var parts []partitionSpec
-	for i := 0; i < 4; i++ {
+	var parts []PartitionSpec
+	for i := range 4 {
 		off := 0x1BE + i*16
 		typ := mbr[off+4]
 		count := u32le(mbr, off+12)
 		if typ == 0 || count == 0 {
 			continue
 		}
-		parts = append(parts, partitionSpec{
+		parts = append(parts, PartitionSpec{
 			Number:      i + 1,
 			TypeByte:    typ,
 			Bootable:    mbr[off] == 0x80,

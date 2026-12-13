@@ -1,4 +1,4 @@
-package main
+package notwoe
 
 import (
 	"os"
@@ -54,7 +54,7 @@ func TestGPTRoundTrip(t *testing.T) {
 	u1 := randomGUID()
 	u2 := randomGUID()
 	diskGUID := randomGUID()
-	parts := []partitionSpec{
+	parts := []PartitionSpec{
 		{Number: 1, Name: "EFI System", TypeGUID: guidESPSys, UniqueGUID: u1, StartSector: 2048, SectorCount: 2048 * 100},
 		{Number: 2, Name: "Data Vol", TypeGUID: guidBasicData, UniqueGUID: u2, StartSector: 2048 * 200, SectorCount: 2048 * 200},
 	}
@@ -72,9 +72,9 @@ func TestGPTRoundTrip(t *testing.T) {
 	if mbr[510] != 0x55 || mbr[511] != 0xAA {
 		t.Errorf("protective MBR signature missing")
 	}
-	got, dg, err := readGPT(f, total)
+	got, dg, err := ReadGPT(f, total)
 	if err != nil {
-		t.Fatalf("readGPT: %v", err)
+		t.Fatalf("ReadGPT: %v", err)
 	}
 	if dg != diskGUID {
 		t.Errorf("disk GUID mismatch %s vs %s", dg.String(), diskGUID.String())
@@ -97,23 +97,23 @@ func TestGPTRoundTrip(t *testing.T) {
 	if _, err := f.WriteAt(bad[50:51], 512+50); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := readGPT(f, total); err == nil {
+	if _, _, err := ReadGPT(f, total); err == nil {
 		t.Errorf("expected CRC error after corrupting GPT header")
 	}
 }
 
 func TestMBRRoundTrip(t *testing.T) {
 	f, _ := tempDiskFile(t, 2048*200)
-	parts := []partitionSpec{
+	parts := []PartitionSpec{
 		{Number: 1, Name: "ESP", TypeByte: 0xEF, Bootable: true, StartSector: 2048, SectorCount: 2048 * 50},
 		{Number: 2, Name: "DATA", TypeByte: 0x07, StartSector: 2048 * 100, SectorCount: 2048 * 50},
 	}
 	if err := writeMBR(f, parts, 0xDEADBEEF); err != nil {
 		t.Fatalf("writeMBR: %v", err)
 	}
-	got, err := readMBR(f)
+	got, err := ReadMBR(f)
 	if err != nil {
-		t.Fatalf("readMBR: %v", err)
+		t.Fatalf("ReadMBR: %v", err)
 	}
 	if len(got) != 2 {
 		t.Fatalf("got %d partitions", len(got))
@@ -126,29 +126,29 @@ func TestMBRRoundTrip(t *testing.T) {
 	}
 	// GPT protective detection.
 	const total = uint64(2048 * 200)
-	if err := writeGPT(f, total, randomGUID(), []partitionSpec{
+	if err := writeGPT(f, total, randomGUID(), []PartitionSpec{
 		{Number: 1, Name: "EFI System", TypeGUID: guidESPSys, UniqueGUID: randomGUID(), StartSector: 2048, SectorCount: 2048},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readMBR(f); err == nil {
-		t.Errorf("readMBR should reject protective MBR")
+	if _, err := ReadMBR(f); err == nil {
+		t.Errorf("ReadMBR should reject protective MBR")
 	}
 }
 
 func TestValidatePartitions(t *testing.T) {
-	overlap := []partitionSpec{
+	overlap := []PartitionSpec{
 		{Number: 1, StartSector: 100, SectorCount: 100},
 		{Number: 2, StartSector: 150, SectorCount: 100},
 	}
 	if err := validatePartitions(overlap, 100000); err == nil {
 		t.Errorf("overlap not detected")
 	}
-	beyond := []partitionSpec{{Number: 1, StartSector: 99990, SectorCount: 100}}
+	beyond := []PartitionSpec{{Number: 1, StartSector: 99990, SectorCount: 100}}
 	if err := validatePartitions(beyond, 100000); err == nil {
 		t.Errorf("out-of-range not detected")
 	}
-	ok := []partitionSpec{{Number: 1, StartSector: 100, SectorCount: 100}}
+	ok := []PartitionSpec{{Number: 1, StartSector: 100, SectorCount: 100}}
 	if err := validatePartitions(ok, 100000); err != nil {
 		t.Errorf("valid partition rejected: %v", err)
 	}

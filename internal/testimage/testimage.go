@@ -1,33 +1,59 @@
-package main
+package testimage
 
-// Synthetic ISO9660 (+Joliet, El Torito) image builder for tests. It follows
-// ECMA-119 directory record layout so the reader is exercised against the
-// spec layout (fixed part 33 bytes, identifier at byte 33, pad when the
-// identifier length is even).
+// Package testimage builds synthetic ISO9660 (+Joliet, El Torito) images
+// for tests. It follows the ECMA-119 directory record layout (fixed part
+// 33 bytes, identifier at byte 33, pad when the identifier length is even)
+// so readers are exercised against the spec layout.
 
 import (
 	"bytes"
 	"encoding/binary"
 	"sort"
 	"strings"
-	"testing"
+	"unicode/utf16"
 )
 
-type isoTestFile struct {
+type extent struct {
+	lba    uint32
+	length int64
+}
+
+func u16le(b []byte, off int) uint16 {
+	return uint16(b[off]) | uint16(b[off+1])<<8
+}
+
+func utf16UnitsOf(s string) []uint16 {
+	return utf16.Encode([]rune(s))
+}
+
+func put16le(b []byte, off int, v uint16) {
+	b[off] = byte(v)
+	b[off+1] = byte(v >> 8)
+}
+
+func put32le(b []byte, off int, v uint32) {
+	b[off] = byte(v)
+	b[off+1] = byte(v >> 8)
+	b[off+2] = byte(v >> 16)
+	b[off+3] = byte(v >> 24)
+}
+
+// File is one file (or explicit directory) in a synthetic image.
+type File struct {
 	Path   string // e.g. "sources/install.wim"
 	Data   []byte
 	IsDir  bool
 	Chunks [][]byte // if set, file data is split into these extents (multi-extent)
 }
 
-type isoTestNode struct {
+type node struct {
 	name     string
 	isDir    bool
 	data     []byte
 	chunks   [][]byte
-	children []*isoTestNode
+	children []*node
 	// allocated extents (file data, shared between trees)
-	extents []isoExtent
+	extents []extent
 	// per-tree directory extents
 	priLBA  uint32
 	priSize int64
@@ -35,7 +61,7 @@ type isoTestNode struct {
 	jolSize int64
 }
 
-func (n *isoTestNode) findChild(name string) *isoTestNode {
+func (n *node) findChild(name string) *node {
 	for _, c := range n.children {
 		if strings.EqualFold(c.name, name) {
 			return c
@@ -44,10 +70,11 @@ func (n *isoTestNode) findChild(name string) *isoTestNode {
 	return nil
 }
 
-func buildISO(t *testing.T, files []isoTestFile, volID string, joliet, eltorito bool) []byte {
-	t.Helper()
-	root := &isoTestNode{name: "", isDir: true}
-	var fileNodes []*isoTestNode
+// Build constructs a synthetic ISO9660 image with optional Joliet tree
+// and El Torito boot catalog. File paths use slashes ("sources/install.wim").
+func Build(files []File, volID string, joliet, eltorito bool) []byte {
+	root := &node{name: "", isDir: true}
+	var fileNodes []*node
 	for _, f := range files {
 		parts := strings.Split(strings.Trim(f.Path, "/"), "/")
 		cur := root
@@ -55,7 +82,7 @@ func buildISO(t *testing.T, files []isoTestFile, volID string, joliet, eltorito 
 			isLast := i == len(parts)-1
 			child := cur.findChild(p)
 			if child == nil {
-				child = &isoTestNode{name: p, isDir: !isLast || f.IsDir}
+				child = &node{name: p, isDir: !isLast || f.IsDir}
 				cur.children = append(cur.children, child)
 			}
 			if isLast {
@@ -105,7 +132,7 @@ func buildISO(t *testing.T, files []isoTestFile, volID string, joliet, eltorito 
 		for _, ch := range chunks {
 			// A zero-length chunk needs no sectors: the formula advances
 			// the cursor by zero and the extent stays at the cursor.
-			fn.extents = append(fn.extents, isoExtent{lba: cursor, length: int64(len(ch))})
+			fn.extents = append(fn.extents, extent{lba: cursor, length: int64(len(ch))})
 			cursor += uint32((len(ch) + 2047) / 2048)
 		}
 	}
@@ -211,7 +238,7 @@ func buildISO(t *testing.T, files []isoTestFile, volID string, joliet, eltorito 
 		put16le(cat, 28, 0)
 		cat[30], cat[31] = 0x55, 0xAA
 		var sum uint32
-		for i := 0; i < 16; i++ {
+		for i := range 16 {
 			sum += uint32(u16le(cat, i*2))
 		}
 		put16le(cat, 28, uint16(-int16(sum)))
@@ -247,8 +274,8 @@ func buildISO(t *testing.T, files []isoTestFile, volID string, joliet, eltorito 
 	writeSector(termSector, term)
 
 	// directories (primary & joliet)
-	var writeDirs func(n *isoTestNode, jol bool, parentLBA uint32, parentSize int64)
-	writeDirs = func(n *isoTestNode, jol bool, parentLBA uint32, parentSize int64) {
+	var writeDirs func(n *node, jol bool, parentLBA uint32, parentSize int64)
+	writeDirs = func(n *node, jol bool, parentLBA uint32, parentSize int64) {
 		data := buildDirData(n, jol, parentLBA, parentSize)
 		lba := n.priLBA
 		sz := n.priSize
@@ -270,9 +297,9 @@ func buildISO(t *testing.T, files []isoTestFile, volID string, joliet, eltorito 
 	return img.Bytes()
 }
 
-func findNode(root *isoTestNode, p string) *isoTestNode {
+func findNode(root *node, p string) *node {
 	cur := root
-	for _, part := range strings.Split(p, "/") {
+	for part := range strings.SplitSeq(p, "/") {
 		cur = cur.findChild(part)
 		if cur == nil {
 			return nil
@@ -281,7 +308,7 @@ func findNode(root *isoTestNode, p string) *isoTestNode {
 	return cur
 }
 
-func sortDirChildren(n *isoTestNode) {
+func sortDirChildren(n *node) {
 	sort.Slice(n.children, func(i, j int) bool {
 		return strings.ToLower(n.children[i].name) < strings.ToLower(n.children[j].name)
 	})
@@ -346,7 +373,7 @@ func makeDirRecord(lba uint32, size int64, isDir, multiNext bool, ident []byte) 
 	return rec
 }
 
-func dirDataSize(n *isoTestNode, jol bool) int64 {
+func dirDataSize(n *node, jol bool) int64 {
 	var size int64
 	// . and ..
 	size += int64(len(makeDirRecord(0, 0, true, false, []byte{0x00})))
@@ -367,7 +394,7 @@ func dirDataSize(n *isoTestNode, jol bool) int64 {
 	return size
 }
 
-func computeDirSizes(n *isoTestNode, jolietPresent bool) {
+func computeDirSizes(n *node, jolietPresent bool) {
 	n.priSize = dirDataSize(n, false)
 	if jolietPresent {
 		n.jolSize = dirDataSize(n, true)
@@ -379,7 +406,7 @@ func computeDirSizes(n *isoTestNode, jolietPresent bool) {
 	}
 }
 
-func assignDirLBAs(n *isoTestNode, cursor *uint32, primary bool) {
+func assignDirLBAs(n *node, cursor *uint32, primary bool) {
 	sectors := uint32(0)
 	if primary {
 		n.priLBA = *cursor
@@ -399,7 +426,7 @@ func assignDirLBAs(n *isoTestNode, cursor *uint32, primary bool) {
 	}
 }
 
-func buildDirData(n *isoTestNode, jol bool, parentLBA uint32, parentSize int64) []byte {
+func buildDirData(n *node, jol bool, parentLBA uint32, parentSize int64) []byte {
 	var buf bytes.Buffer
 	selfLBA, selfSize := n.priLBA, n.priSize
 	if jol {

@@ -7,6 +7,8 @@ import (
 	"io"
 	"sort"
 	"text/tabwriter"
+
+	"github.com/rizdarmwn/notwoe"
 )
 
 func newFlagSet(name string, stderr io.Writer, usage string) *flag.FlagSet {
@@ -49,13 +51,13 @@ func runList(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	devs, err := listDevicesPlatform()
+	devs, err := notwoe.ListDevices()
 	if err != nil {
 		fmt.Fprintf(stderr, "notwoe: %v\n", err)
 		return 1
 	}
 	if devs == nil {
-		devs = []deviceInfo{}
+		devs = []notwoe.DeviceInfo{}
 	}
 	if asJSON {
 		enc := json.NewEncoder(stdout)
@@ -69,7 +71,7 @@ func runList(args []string, stdout, stderr io.Writer) int {
 	w := tabwriter.NewWriter(stdout, 2, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "NAME\tPATH\tSIZE\tREMOVABLE\tMODEL\tSERIAL")
 	for _, d := range devs {
-		fmt.Fprintf(w, "%s\t%s\t%s (%d)\t%v\t%s\t%s\n", d.Name, d.Path, formatBytes(d.Size), d.Size, d.Removable, d.Model, d.Serial)
+		fmt.Fprintf(w, "%s\t%s\t%s (%d)\t%v\t%s\t%s\n", d.Name, d.Path, notwoe.FormatBytes(d.Size), d.Size, d.Removable, d.Model, d.Serial)
 	}
 	w.Flush()
 	return 0
@@ -82,8 +84,8 @@ type fileJSON struct {
 }
 
 type infoJSON struct {
-	Info  isoInfo    `json:"info"`
-	Files []fileJSON `json:"files,omitempty"`
+	Info  notwoe.IsoInfo `json:"info"`
+	Files []fileJSON     `json:"files,omitempty"`
 }
 
 func runInfo(args []string, stdout, stderr io.Writer) int {
@@ -108,13 +110,13 @@ func runInfo(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "notwoe: info requires an image path")
 		return 2
 	}
-	src, err := openSource(image)
+	src, err := notwoe.OpenSource(image)
 	if err != nil {
 		fmt.Fprintf(stderr, "notwoe: %v\n", err)
 		return 1
 	}
 	defer src.Close()
-	info := src.info
+	info := src.Info()
 
 	if asJSON {
 		out := infoJSON{Info: info}
@@ -133,7 +135,7 @@ func runInfo(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	fmt.Fprintf(stdout, "Image:       %s (%s)\n", info.ImagePath, formatBytes(info.ImageSize))
+	fmt.Fprintf(stdout, "Image:       %s (%s)\n", info.ImagePath, notwoe.FormatBytes(info.ImageSize))
 	fmt.Fprintf(stdout, "Format:      %s\n", info.Format)
 	if info.VolumeID != "" {
 		fmt.Fprintf(stdout, "Volume ID:   %s\n", info.VolumeID)
@@ -157,7 +159,7 @@ func runInfo(args []string, stdout, stderr io.Writer) int {
 	w := info.Windows
 	if w.IsWindows || w.InstallImage != "" || w.HasUEFIBoot || w.HasBootWim {
 		fmt.Fprintln(stdout, "Windows installation image:")
-		fmt.Fprintf(stdout, "  Install image: %s (%s)\n", emptyDash(w.InstallImage), formatBytes(w.InstallImageSz))
+		fmt.Fprintf(stdout, "  Install image: %s (%s)\n", emptyDash(w.InstallImage), notwoe.FormatBytes(w.InstallImageSz))
 		fmt.Fprintf(stdout, "  UEFI boot:     %s\n", emptyDash(w.UEFIBootFile))
 		fmt.Fprintf(stdout, "  boot.wim:      %s\n", emptyDash(w.BootWimFile))
 		fmt.Fprintf(stdout, "  Legacy bootmgr:%v\n", w.HasLegacyBoot)
@@ -173,11 +175,11 @@ func runInfo(args []string, stdout, stderr io.Writer) int {
 			if f.IsDir {
 				kind = "dir"
 			}
-			fmt.Fprintf(wtr, "  %s\t%s\t%s\n", kind, f.Path, formatBytes(f.Size))
+			fmt.Fprintf(wtr, "  %s\t%s\t%s\n", kind, f.Path, notwoe.FormatBytes(f.Size))
 		}
 		wtr.Flush()
 	} else {
-		largest := append([]SourceFile(nil), src.Files()...)
+		largest := append([]notwoe.SourceFile(nil), src.Files()...)
 		sort.Slice(largest, func(i, j int) bool { return largest[i].Size > largest[j].Size })
 		fmt.Fprintln(stdout, "\nLargest files:")
 		n := 0
@@ -185,7 +187,7 @@ func runInfo(args []string, stdout, stderr io.Writer) int {
 			if f.IsDir || n >= 10 {
 				continue
 			}
-			fmt.Fprintf(stdout, "  %s (%s)\n", f.Path, formatBytes(f.Size))
+			fmt.Fprintf(stdout, "  %s (%s)\n", f.Path, notwoe.FormatBytes(f.Size))
 			n++
 		}
 	}

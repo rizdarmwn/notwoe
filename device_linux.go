@@ -1,6 +1,6 @@
 //go:build linux
 
-package main
+package notwoe
 
 import (
 	"os"
@@ -18,13 +18,13 @@ const (
 	blkRereadPartitions = 0x1269
 )
 
-func listDevicesPlatform() ([]deviceInfo, error) {
+func ListDevices() ([]DeviceInfo, error) {
 	procSizes := parseProcPartitions(readFileString("/proc/partitions"))
 	entries, err := os.ReadDir("/sys/block")
 	if err != nil {
 		return nil, err
 	}
-	var out []deviceInfo
+	var out []DeviceInfo
 	for _, e := range entries {
 		name := e.Name()
 		if strings.HasPrefix(name, "ram") || strings.HasPrefix(name, "zram") {
@@ -42,7 +42,7 @@ func listDevicesPlatform() ([]deviceInfo, error) {
 			readFileTrimmed(filepath.Join(base, "device/name")),
 			readFileTrimmed(filepath.Join(base, "device/vendor")),
 		)
-		out = append(out, deviceInfo{
+		out = append(out, DeviceInfo{
 			Name:      name,
 			Path:      "/dev/" + name,
 			Size:      size,
@@ -80,7 +80,7 @@ func firstNonEmpty(vals ...string) string {
 // parseProcPartitions maps device name -> size in bytes (blocks are 1024B).
 func parseProcPartitions(text string) map[string]int64 {
 	out := map[string]int64{}
-	for _, line := range strings.Split(text, "\n") {
+	for line := range strings.SplitSeq(text, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 4 {
 			continue
@@ -104,7 +104,7 @@ func platformBlockSize(f *os.File) (int64, error) {
 }
 
 func rereadPartitionsOS(f *os.File) {
-	for attempt := 0; attempt < 5; attempt++ {
+	for range 5 {
 		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), uintptr(blkRereadPartitions), 0)
 		if errno == 0 {
 			return
@@ -119,7 +119,7 @@ func deviceMounts(_ string) ([]mountInfo, error) {
 
 func parseProcMounts(text string) []mountInfo {
 	var out []mountInfo
-	for _, line := range strings.Split(text, "\n") {
+	for line := range strings.SplitSeq(text, "\n") {
 		if line == "" {
 			continue
 		}

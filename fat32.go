@@ -1,4 +1,4 @@
-package main
+package notwoe
 
 // FAT32 formatter/writer (for the Windows-mode ESP partition) and the
 // planning logic used to size it. All chains are allocated contiguously
@@ -356,7 +356,7 @@ func writeFAT32(w io.WriterAt, partitionOffset int64, partitionSectors uint64, p
 	// Iterate FAT size / cluster count for the actual partition size.
 	fatSectors := uint64(1)
 	var clusters uint64
-	for iter := 0; iter < 16; iter++ {
+	for range 16 {
 		if partitionSectors < 32+2*fatSectors {
 			return fmt.Errorf("FAT32 partition too small (%d sectors)", partitionSectors)
 		}
@@ -479,8 +479,8 @@ func writeFAT32(w io.WriterAt, partitionOffset int64, partitionSectors uint64, p
 	// Pad FAT to fatSectors*512.
 	fatPadded := make([]byte, fatSectors*512)
 	copy(fatPadded, fatBytes)
-	for f := uint64(0); f < 2; f++ {
-		off := partitionOffset + int64((32+f*fatSectors)*512)
+	for f := range 2 {
+		off := partitionOffset + int64((32+uint64(f)*fatSectors)*512)
 		if err := writeAllAt(w, off, fatPadded); err != nil {
 			return fmt.Errorf("writing FAT32 FAT: %w", err)
 		}

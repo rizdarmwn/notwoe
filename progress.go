@@ -1,4 +1,4 @@
-package main
+package notwoe
 
 import (
 	"fmt"
@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-// progressReporter renders phase-based progress to a writer (stderr).
-type progressReporter struct {
+// ProgressReporter renders phase-based progress to a writer (stderr).
+type ProgressReporter struct {
 	w          io.Writer
 	tty        bool
 	total      int64
@@ -18,56 +18,91 @@ type progressReporter struct {
 	start      time.Time
 	lastRender time.Time
 	lastPct    int
+	lastNotify time.Time
+	onProgress func(fraction float64, phase string, done, total int64)
 }
 
-func newProgress(w io.Writer, tty bool, total int64) *progressReporter {
-	return &progressReporter{w: w, tty: tty, total: total, start: time.Now(), lastPct: -1}
+func NewProgress(w io.Writer, tty bool, total int64) *ProgressReporter {
+	return &ProgressReporter{w: w, tty: tty, total: total, start: time.Now(), lastPct: -1}
 }
 
-func (p *progressReporter) SetTotal(total int64) {
+func (p *ProgressReporter) SetTotal(total int64) {
 	p.total = total
 	p.start = time.Now()
 }
 
-func (p *progressReporter) StartPhase(name string, phaseTotal int64) {
-	if p == nil || p.w == nil {
+// OnProgress registers a callback invoked (throttled, from whichever
+// goroutine calls Add) with the overall fraction, current phase, and
+// done/total bytes. It lets a GUI drive a progress bar from the same
+// writers the CLI uses. The callback must be goroutine-safe (e.g. post to
+// the UI thread); progress state itself is owned by the writing goroutine.
+func (p *ProgressReporter) OnProgress(fn func(fraction float64, phase string, done, total int64)) *ProgressReporter {
+	p.onProgress = fn
+	return p
+}
+
+func (p *ProgressReporter) notify(force bool) {
+	if p.onProgress == nil {
+		return
+	}
+	now := time.Now()
+	if !force && now.Sub(p.lastNotify) < 50*time.Millisecond {
+		return
+	}
+	p.lastNotify = now
+	frac := 0.0
+	if p.total > 0 {
+		frac = float64(p.overallDone()) / float64(p.total)
+		if frac > 1 {
+			frac = 1
+		}
+	}
+	p.onProgress(frac, p.phaseName, p.overallDone(), p.total)
+}
+
+func (p *ProgressReporter) StartPhase(name string, phaseTotal int64) {
+	if p == nil {
 		return
 	}
 	p.phaseBase += p.phaseDone
 	p.phaseDone = 0
 	p.phaseName = name
 	p.lastPct = -1
+	p.notify(true)
 	p.render(true)
 }
 
-func (p *progressReporter) Add(n int64) {
+func (p *ProgressReporter) Add(n int64) {
 	if p == nil || n <= 0 {
 		return
 	}
 	p.phaseDone += n
+	p.notify(false)
 	p.render(false)
 }
 
-func (p *progressReporter) EndPhase() {
-	if p == nil || p.w == nil {
+func (p *ProgressReporter) EndPhase() {
+	if p == nil {
 		return
 	}
+	p.notify(true)
 	p.render(true)
 }
 
-func (p *progressReporter) Finish() {
-	if p == nil || p.w == nil {
+func (p *ProgressReporter) Finish() {
+	if p == nil {
 		return
 	}
+	p.notify(true)
 	p.render(true)
-	if p.tty {
+	if p.tty && p.w != nil {
 		fmt.Fprintln(p.w)
 	}
 }
 
-func (p *progressReporter) overallDone() int64 { return p.phaseBase + p.phaseDone }
+func (p *ProgressReporter) overallDone() int64 { return p.phaseBase + p.phaseDone }
 
-func (p *progressReporter) render(force bool) {
+func (p *ProgressReporter) render(force bool) {
 	if p.w == nil {
 		return
 	}
@@ -99,7 +134,7 @@ func (p *progressReporter) render(force bool) {
 		eta = " ETA " + formatDuration(time.Duration(secs)*time.Second)
 	}
 	line := fmt.Sprintf("%s: %d%% (%s/%s) at %s/s%s",
-		p.phaseName, pct, formatBytes(p.overallDone()), formatBytes(p.total), formatBytes(int64(speed)), eta)
+		p.phaseName, pct, FormatBytes(p.overallDone()), FormatBytes(p.total), FormatBytes(int64(speed)), eta)
 	if p.tty {
 		bar := progressBar(pct, 24)
 		fmt.Fprintf(p.w, "\r%s %s", bar, line)

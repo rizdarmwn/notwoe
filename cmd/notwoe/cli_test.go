@@ -3,13 +3,15 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"github.com/rizdarmwn/notwoe"
+	"github.com/rizdarmwn/notwoe/internal/testimage"
 	"strings"
 	"testing"
 )
 
 func TestInfoCommandJSON(t *testing.T) {
-	img := buildISO(t, []isoTestFile{{Path: "HELLO.TXT", Data: []byte("hi")}}, "JSONVOL", true, false)
-	p := writeTempImage(t, "info.iso", img)
+	img := testimage.Build([]testimage.File{{Path: "HELLO.TXT", Data: []byte("hi")}}, "JSONVOL", true, false)
+	p := writeTempCLI(t, "info.iso", img)
 	var stdout, stderr bytes.Buffer
 	code := run([]string{"info", p, "--files", "--json"}, bytes.NewReader(nil), &stdout, &stderr)
 	if code != 0 {
@@ -34,8 +36,8 @@ func TestInfoCommandJSON(t *testing.T) {
 }
 
 func TestInfoCommandHuman(t *testing.T) {
-	img := buildISO(t, []isoTestFile{{Path: "HELLO.TXT", Data: []byte("hi")}}, "HUMANVOL", false, false)
-	p := writeTempImage(t, "info2.iso", img)
+	img := testimage.Build([]testimage.File{{Path: "HELLO.TXT", Data: []byte("hi")}}, "HUMANVOL", false, false)
+	p := writeTempCLI(t, "info2.iso", img)
 	var stdout, stderr bytes.Buffer
 	// Flags after the positional argument must work (interspersed parsing).
 	code := run([]string{"info", p, "--files"}, bytes.NewReader(nil), &stdout, &stderr)
@@ -74,7 +76,7 @@ func TestListCommand(t *testing.T) {
 		t.Logf("list --json exit=%d stderr=%s (platform may not support listing in this environment)", code, stderr.String())
 		return
 	}
-	var devs []deviceInfo
+	var devs []notwoe.DeviceInfo
 	if err := json.Unmarshal(stdout.Bytes(), &devs); err != nil {
 		t.Fatalf("list JSON invalid: %v", err)
 	}

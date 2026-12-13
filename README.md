@@ -1,7 +1,9 @@
 # notwoe
 
-A cross-platform, Rufus-like ISO writer for the command line, written in
-**pure Go with no third-party dependencies** (standard library only).
+A cross-platform, Rufus-like ISO writer with a CLI and a native desktop UI,
+written in **pure Go**. The backend (image reading, both write modes, the
+FAT32/exFAT/GPT writers) is a stdlib-only library package; the only
+third-party dependency is [MyGo](https://mygo.run/) for the GUI.
 
 It has two ways to write a bootable USB stick (or disk image):
 
@@ -16,8 +18,12 @@ Windows installation medium, and `dd` otherwise.
 ## Quick start
 
 ```sh
-# Build (Go 1.21+)
-make build        # or: go build -o notwoe .
+# Build the CLI (Go 1.27+; the module pins MyGo for the GUI)
+make build        # or: go build -o notwoe ./cmd/notwoe
+
+# Run the native UI in development (live reload), or build packaged apps
+cd cmd/notwoe-gui && go tool mygo dev
+cd cmd/notwoe-gui && go tool mygo build   # build/linux-amd64/, .exe, .app, ...
 
 # See your disks
 ./notwoe list
@@ -39,6 +45,38 @@ sudo ./notwoe write --image Win11.iso --device /dev/sdb --mode windows
 Writing to a physical disk requires administrator/root privileges on every
 platform. `notwoe` prints a summary and asks you to type `YES` before it
 touches the device (pass `--yes` to skip the prompt, e.g. in scripts).
+
+## Native UI
+
+The GUI (`cmd/notwoe-gui`, built with [MyGo](https://mygo.run/)'s native
+UI — Go views drawn on the GPU, no webview) is a thin frontend over the
+same backend library: pick an image (file dialog or path), pick a device
+from the enumerated list or type a disk-image path, choose Auto/DD/Windows
+mode (Windows options — partition style, label, ESP/device sizes — appear
+for Windows media), review the confirmation dialog with the full plan, and
+watch progress (in-window bar + taskbar/Dock progress). All preflight
+checks, sizing, and verification are the backend's; the view only holds
+signals and posts worker results back to the UI thread.
+
+```sh
+cd cmd/notwoe-gui
+go tool mygo dev        # develop with live reload
+go tool mygo build      # package for this platform (all platforms: -platform darwin/universal,windows/amd64,linux/amd64)
+go test                 # view tests run window-less via ui.Tester
+```
+
+Icons are [Lucide](https://lucide.dev) SVGs (ISC license, see
+`cmd/notwoe-gui/icons/LICENSE.lucide.txt`), embedded and tinted by MyGo's
+`ui.Icon`.
+
+MyGo has no AppImage output (its Linux formats are `deb`, `rpm`, and
+`pkgbuild`), so `make gui-appimage` wraps the `mygo build` output with
+appimagetool (`cmd/notwoe-gui/scripts/make-appimage.sh`) into
+`build/appimage/notwoe-<version>-x86_64-portable.AppImage` (the portable
+build). For Windows, `make gui-windows-portable` cross-builds the plain
+executable and copies it to `notwoe-<version>-windows-amd64-portable.exe`
+(run it directly, no installer). Like the `.deb`/`.rpm`
+packages it needs GTK 4.14+ on the host.
 
 ## Commands
 
@@ -149,9 +187,10 @@ is used automatically.
 ## Development
 
 ```sh
-make test        # go test ./...  (also runs fsck.fat/fsck.exfat if present)
+make test        # go test ./...  (also runs fsck.fat/fsck.exfat if present; GUI view tests included)
 make vet
-make cross       # builds for linux/windows/darwin/freebsd
+make cross       # CLI builds for linux/windows/darwin
+make gui-build   # packaged native UI apps via go tool mygo build
 ```
 
 The test suite builds synthetic ISO9660/Joliet/El Torito and UDF images,
@@ -167,7 +206,9 @@ NOTWOE_TEST_FIXTURES=~/fixtures go test -run TestRealFixtures -v .
 
 | File | Contents |
 | --- | --- |
-| `main.go`, `cli.go`, `write_cmd.go` | CLI, `list`/`info`/`write` commands |
+| `cmd/notwoe/` (`main.go`, `cli.go`, `write_cmd.go`) | CLI frontend: `list`/`info`/`write` commands |
+| `cmd/notwoe-gui/` (`main.go`, `service.go`) | Native UI frontend (MyGo): view + write orchestration over the library |
+| `internal/testimage/` | Synthetic ISO builder shared by tests |
 | `dd.go` | DD mode |
 | `windows.go` | Windows-mode orchestration + verification |
 | `source.go`, `iso.go`, `udf.go` | ISO9660/Joliet/RockRidge and UDF readers |

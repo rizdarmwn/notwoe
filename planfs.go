@@ -1,4 +1,4 @@
-package main
+package notwoe
 
 // Shared destination filesystem planning: a directory tree built from a flat
 // list of PlanFiles (files and explicit directories). Used by both the FAT32

@@ -1,4 +1,4 @@
-package main
+package notwoe
 
 import (
 	"strings"
@@ -21,18 +21,18 @@ func TestParseSize(t *testing.T) {
 		" 3 MiB ": 3 << 20,
 	}
 	for in, want := range cases {
-		got, err := parseSize(in)
+		got, err := ParseSize(in)
 		if err != nil {
-			t.Errorf("parseSize(%q): %v", in, err)
+			t.Errorf("ParseSize(%q): %v", in, err)
 			continue
 		}
 		if got != want {
-			t.Errorf("parseSize(%q)=%d want %d", in, got, want)
+			t.Errorf("ParseSize(%q)=%d want %d", in, got, want)
 		}
 	}
 	for _, bad := range []string{"", "abc", "12X", "MiB", "- 5", "1.2.3G"} {
-		if _, err := parseSize(bad); err == nil {
-			t.Errorf("parseSize(%q) unexpectedly succeeded", bad)
+		if _, err := ParseSize(bad); err == nil {
+			t.Errorf("ParseSize(%q) unexpectedly succeeded", bad)
 		}
 	}
 }
@@ -47,8 +47,8 @@ func TestFormatBytes(t *testing.T) {
 		3 << 30: "3.0 GiB",
 	}
 	for in, want := range cases {
-		if got := formatBytes(in); got != want {
-			t.Errorf("formatBytes(%d)=%q want %q", in, got, want)
+		if got := FormatBytes(in); got != want {
+			t.Errorf("FormatBytes(%d)=%q want %q", in, got, want)
 		}
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	"github.com/rizdarmwn/notwoe"
 )
 
 const writeUsage = `Usage: notwoe write --image <iso> --device <dev> [--mode auto|dd|windows] [flags]
@@ -52,7 +54,7 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	var espSize, deviceSizeFlag int64
 	if fl.espSizeStr != "" {
-		v, err := parseSize(fl.espSizeStr)
+		v, err := notwoe.ParseSize(fl.espSizeStr)
 		if err != nil || v <= 0 {
 			fmt.Fprintf(stderr, "notwoe: invalid --esp-size %q\n", fl.espSizeStr)
 			return 2
@@ -60,7 +62,7 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		espSize = v
 	}
 	if fl.deviceSizeStr != "" {
-		v, err := parseSize(fl.deviceSizeStr)
+		v, err := notwoe.ParseSize(fl.deviceSizeStr)
 		if err != nil || v <= 0 {
 			fmt.Fprintf(stderr, "notwoe: invalid --device-size %q\n", fl.deviceSizeStr)
 			return 2
@@ -86,17 +88,17 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "notwoe: device %s is a directory\n", fl.device)
 		return 1
 	}
-	if targetExists && isCharDeviceInfo(tInfo) {
+	if targetExists && notwoe.IsCharDeviceInfo(tInfo) {
 		fmt.Fprintf(stderr, "notwoe: refusing to write to character device %s\n", fl.device)
 		return 1
 	}
-	isBlock := targetExists && isBlockDeviceInfo(tInfo)
+	isBlock := targetExists && notwoe.IsBlockDeviceInfo(tInfo)
 	isRegular := !targetExists || tInfo.Mode().IsRegular()
 	if targetExists && !isBlock && !tInfo.Mode().IsRegular() {
 		fmt.Fprintf(stderr, "notwoe: device %s is not a regular file or block device\n", fl.device)
 		return 1
 	}
-	if targetExists && samePathFile(fl.image, fl.device) {
+	if targetExists && notwoe.SamePathFile(fl.image, fl.device) {
 		fmt.Fprintf(stderr, "notwoe: image and device are the same file (%s) — refusing", fl.device)
 		return 1
 	}
@@ -105,7 +107,7 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if isRegular {
 			prelimSize = tInfo.Size()
 		} else {
-			sz, err := probeDeviceSize(fl.device)
+			sz, err := notwoe.ProbeDeviceSize(fl.device)
 			if err != nil {
 				fmt.Fprintf(stderr, "notwoe: cannot determine size of %s: %v\n", fl.device, err)
 				return 1
@@ -116,10 +118,10 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	// --- resolve mode ---
 	resolved := mode
-	var src *source
+	var src *notwoe.Source
 	resolvedWindows := false
 	if mode == "windows" || mode == "auto" {
-		s, oerr := openSource(fl.image)
+		s, oerr := notwoe.OpenSource(fl.image)
 		if oerr != nil {
 			if mode == "auto" {
 				// Not a readable ISO/UDF filesystem image: DD raw copy
@@ -133,7 +135,7 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			src = s
 			resolvedWindows = true
 			resolved = "windows"
-		} else if s.info.Windows.IsWindows {
+		} else if s.Info().Windows.IsWindows {
 			src = s
 			resolvedWindows = true
 			resolved = "windows"
@@ -148,15 +150,15 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	verify := !fl.skipVerify
-	winOpts := windowsOptions{
+	winOpts := notwoe.WindowsOptions{
 		PartitionStyle: fl.partitionStyle,
 		Label:          fl.label,
 		ESPSize:        espSize,
 		Force:          fl.force || fl.allowNonWindows,
 		Verify:         verify,
-		VolumeID:       randomVolumeID(),
+		VolumeID:       notwoe.RandomVolumeID(),
 	}
-	var layout *windowsLayout
+	var layout *notwoe.WindowsLayout
 	var resizeTo int64
 	var winDeviceSize int64
 
@@ -175,7 +177,7 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 					winDeviceSize = deviceSizeFlag
 					resizeTo = deviceSizeFlag
 				} else {
-					fmt.Fprintf(stderr, "notwoe: --device-size %s differs from existing file size %s (pass --force to resize up)\n", formatBytes(deviceSizeFlag), formatBytes(prelimSize))
+					fmt.Fprintf(stderr, "notwoe: --device-size %s differs from existing file size %s (pass --force to resize up)\n", notwoe.FormatBytes(deviceSizeFlag), notwoe.FormatBytes(prelimSize))
 					return 1
 				}
 			} else {
@@ -188,7 +190,7 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "notwoe: windows mode needs a sized target: pre-create the disk image file at the desired size, or pass --device-size")
 			return 1
 		}
-		l, err := computeWindowsLayout(src, winDeviceSize, winOpts)
+		l, err := notwoe.ComputeWindowsLayout(src, winDeviceSize, winOpts)
 		if err != nil {
 			fmt.Fprintf(stderr, "notwoe: %v\n", err)
 			return 1
@@ -200,7 +202,7 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if srcInfo.Mode().IsRegular() {
 			ddSize = srcInfo.Size()
 		} else {
-			sz, err := probeDeviceSize(fl.image)
+			sz, err := notwoe.ProbeDeviceSize(fl.image)
 			if err != nil {
 				fmt.Fprintf(stderr, "notwoe: cannot determine image size: %v\n", err)
 				return 1
@@ -214,23 +216,23 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				return 2
 			}
 			if ddSize > prelimSize {
-				fmt.Fprintf(stderr, "notwoe: image (%s) is larger than device %s (%s)\n", formatBytes(ddSize), fl.device, formatBytes(prelimSize))
+				fmt.Fprintf(stderr, "notwoe: image (%s) is larger than device %s (%s)\n", notwoe.FormatBytes(ddSize), fl.device, notwoe.FormatBytes(prelimSize))
 				return 1
 			}
 		case isRegular && targetExists && prelimSize >= ddSize && prelimSize > 0:
 			if deviceSizeFlag > 0 && deviceSizeFlag != prelimSize {
-				fmt.Fprintf(stderr, "notwoe: --device-size %s differs from existing file size %s\n", formatBytes(deviceSizeFlag), formatBytes(prelimSize))
+				fmt.Fprintf(stderr, "notwoe: --device-size %s differs from existing file size %s\n", notwoe.FormatBytes(deviceSizeFlag), notwoe.FormatBytes(prelimSize))
 				return 1
 			}
 		case isRegular && deviceSizeFlag > 0:
 			if deviceSizeFlag < ddSize {
-				fmt.Fprintf(stderr, "notwoe: --device-size %s is smaller than the image (%s)\n", formatBytes(deviceSizeFlag), formatBytes(ddSize))
+				fmt.Fprintf(stderr, "notwoe: --device-size %s is smaller than the image (%s)\n", notwoe.FormatBytes(deviceSizeFlag), notwoe.FormatBytes(ddSize))
 				return 1
 			}
 			resizeTo = deviceSizeFlag
 		case isRegular:
 			if targetExists && prelimSize > 0 && !fl.force {
-				fmt.Fprintf(stderr, "notwoe: disk image file %s (%s) is smaller than the image (%s); pass --force to resize it\n", fl.device, formatBytes(prelimSize), formatBytes(ddSize))
+				fmt.Fprintf(stderr, "notwoe: disk image file %s (%s) is smaller than the image (%s); pass --force to resize it\n", fl.device, notwoe.FormatBytes(prelimSize), notwoe.FormatBytes(ddSize))
 				return 1
 			}
 			resizeTo = ddSize
@@ -240,7 +242,7 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	// --- mounted / system-disk safety ---
 	if isBlock {
-		if err := checkDeviceSafety(fl.device, false, fl.force, fl.forceSystem); err != nil {
+		if err := notwoe.CheckDeviceSafety(fl.device, false, fl.force, fl.forceSystem); err != nil {
 			fmt.Fprintf(stderr, "notwoe: %v\n", err)
 			return 1
 		}
@@ -248,17 +250,17 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	// --- confirmation summary ---
 	fmt.Fprintf(stdout, "notwoe write\n")
-	fmt.Fprintf(stdout, "  Image:  %s (%s)\n", fl.image, formatBytes(srcInfo.Size()))
+	fmt.Fprintf(stdout, "  Image:  %s (%s)\n", fl.image, notwoe.FormatBytes(srcInfo.Size()))
 	fmt.Fprintf(stdout, "  Device: %s%s\n", fl.device, map[bool]string{true: " (new disk image file)", false: ""}[!targetExists])
 	fmt.Fprintf(stdout, "  Mode:   %s\n", resolved)
 	if resolvedWindows {
-		fmt.Fprintf(stdout, "  Partitions: %s, ESP %s + data %s (device %s)\n", layout.style, formatBytes(layout.espSizeBytes), formatBytes(int64(layout.dataSectors)*512), formatBytes(winDeviceSize))
-		fmt.Fprintf(stdout, "  Label:  %s\n", layout.label)
-		if !src.info.Windows.IsWindows {
+		fmt.Fprintf(stdout, "  Partitions: %s, ESP %s + data %s (device %s)\n", layout.Style, notwoe.FormatBytes(layout.ESPSizeBytes), notwoe.FormatBytes(int64(layout.DataSectors)*512), notwoe.FormatBytes(winDeviceSize))
+		fmt.Fprintf(stdout, "  Label:  %s\n", layout.Label)
+		if !src.Info().Windows.IsWindows {
 			fmt.Fprintln(stdout, "  WARNING: image was not detected as a Windows installation medium (forced)")
 		}
 	} else {
-		fmt.Fprintf(stdout, "  Bytes:  %s (raw copy to start of device)\n", formatBytes(winDeviceSize))
+		fmt.Fprintf(stdout, "  Bytes:  %s (raw copy to start of device)\n", notwoe.FormatBytes(winDeviceSize))
 	}
 	fmt.Fprintf(stdout, "  Verify: %v (SHA-256 read-back)\n", verify)
 	fmt.Fprintln(stdout, "  WARNING: all data on the target device will be overwritten.")
@@ -272,42 +274,42 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	// --- open target ---
-	dev, err := openBlockDevice(fl.device, !targetExists)
+	dev, err := notwoe.OpenBlockDevice(fl.device, !targetExists)
 	if err != nil {
 		fmt.Fprintf(stderr, "notwoe: %v\n", err)
 		return 1
 	}
 	defer dev.Close()
-	if dev.isRegular && resizeTo > 0 && resizeTo != dev.Size() {
-		if err := dev.resizeRegular(resizeTo); err != nil {
+	if dev.IsRegular() && resizeTo > 0 && resizeTo != dev.Size() {
+		if err := dev.ResizeRegular(resizeTo); err != nil {
 			fmt.Fprintf(stderr, "notwoe: resizing %s: %v\n", fl.device, err)
 			return 1
 		}
 	}
 	tty := false
 	if ef, ok := stderr.(*os.File); ok {
-		tty = isTerminalFile(ef)
+		tty = notwoe.IsTerminalFile(ef)
 	}
-	prog := newProgress(stderr, tty, 0)
+	prog := notwoe.NewProgress(stderr, tty, 0)
 
 	if resolvedWindows {
 		// Re-validate the layout against the authoritative opened size.
-		// writeWindowsImage recomputes its own plan; this preflight fails
+		// notwoe.WriteWindowsImage recomputes its own plan; this preflight fails
 		// early with a clear error if the probed size was wrong.
 		if dev.Size() != winDeviceSize {
-			if _, err := computeWindowsLayout(src, dev.Size(), winOpts); err != nil {
+			if _, err := notwoe.ComputeWindowsLayout(src, dev.Size(), winOpts); err != nil {
 				fmt.Fprintf(stderr, "notwoe: %v\n", err)
 				return 1
 			}
 		}
 		winOpts.Progress = prog
-		res, err := writeWindowsImage(src, dev, winOpts)
+		res, err := notwoe.WriteWindowsImage(src, dev, winOpts)
 		prog.Finish()
 		if err != nil {
 			fmt.Fprintf(stderr, "notwoe: %v\n", err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "\nDone. Wrote %s image to %s in windows mode (%s).\n", formatBytes(res.DataBytes), fl.device, res.PartitionStyle)
+		fmt.Fprintf(stdout, "\nDone. Wrote %s image to %s in windows mode (%s).\n", notwoe.FormatBytes(res.DataBytes), fl.device, res.PartitionStyle)
 		for _, p := range res.Partitions {
 			var tname string
 			if res.PartitionStyle == "gpt" {
@@ -315,7 +317,7 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			} else {
 				tname = fmt.Sprintf("%s (type 0x%02x)", p.Name, p.TypeByte)
 			}
-			fmt.Fprintf(stdout, "  Partition %d: %s, %s at LBA %d\n", p.Number, tname, formatBytes(int64(p.SectorCount)*512), p.StartSector)
+			fmt.Fprintf(stdout, "  Partition %d: %s, %s at LBA %d\n", p.Number, tname, notwoe.FormatBytes(int64(p.SectorCount)*512), p.StartSector)
 		}
 		if res.InstallImage != "" {
 			fmt.Fprintf(stdout, "  Install image: %s sha256:%s\n", res.InstallImage, res.InstallSHA256)
@@ -326,13 +328,13 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	res, err := writeDDImage(fl.image, dev, ddOptions{Verify: verify, Progress: prog})
+	res, err := notwoe.WriteDDImage(fl.image, dev, notwoe.DDOptions{Verify: verify, Progress: prog})
 	prog.Finish()
 	if err != nil {
 		fmt.Fprintf(stderr, "notwoe: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "\nDone. Wrote %s to %s (DD mode).\n", formatBytes(res.BytesWritten), fl.device)
+	fmt.Fprintf(stdout, "\nDone. Wrote %s to %s (DD mode).\n", notwoe.FormatBytes(res.BytesWritten), fl.device)
 	fmt.Fprintf(stdout, "  Source SHA-256: %s\n", res.SourceSHA256)
 	if res.Verified {
 		fmt.Fprintf(stdout, "  Device SHA-256: %s (verified)\n", res.DeviceSHA256)

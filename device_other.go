@@ -1,13 +1,13 @@
 //go:build !linux && !darwin && !windows
 
-package main
+package notwoe
 
 import (
 	"fmt"
 	"os"
 )
 
-func listDevicesPlatform() ([]deviceInfo, error) {
+func ListDevices() ([]DeviceInfo, error) {
 	return nil, fmt.Errorf("device listing is not supported on this platform; specify --device explicitly")
 }
 

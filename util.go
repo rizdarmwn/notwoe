@@ -1,4 +1,4 @@
-package main
+package notwoe
 
 import (
 	"fmt"
@@ -66,9 +66,9 @@ func alignUpUint64(x, a uint64) uint64 {
 
 // --- GUID (GPT mixed-endian) -------------------------------------------------
 
-type guid [16]byte
+type GUID [16]byte
 
-func (g guid) String() string {
+func (g GUID) String() string {
 	d1 := u32le(g[:], 0)
 	d2 := u16le(g[:], 4)
 	d3 := u16le(g[:], 6)
@@ -76,8 +76,8 @@ func (g guid) String() string {
 		d1, d2, d3, g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15])
 }
 
-func parseGUID(s string) (guid, error) {
-	var g guid
+func parseGUID(s string) (GUID, error) {
+	var g GUID
 	parts := strings.Split(s, "-")
 	if len(parts) != 5 {
 		return g, fmt.Errorf("invalid GUID %q", s)
@@ -111,7 +111,7 @@ var (
 	guidBasicData = mustGUID("EBD0A0A2-B9E5-4433-87C0-68B6B6B673A6")
 )
 
-func mustGUID(s string) guid {
+func mustGUID(s string) GUID {
 	g, err := parseGUID(s)
 	if err != nil {
 		panic(err)
@@ -160,10 +160,6 @@ func exfatTimeCS(t time.Time) byte {
 
 // --- UTF-16 helpers ----------------------------------------------------------
 
-func utf16UnitsOf(s string) []uint16 {
-	return utf16.Encode([]rune(s))
-}
-
 func utf16DecodeBE(b []byte) string {
 	u := make([]uint16, 0, len(b)/2)
 	for i := 0; i+2 <= len(b); i += 2 {
@@ -174,7 +170,7 @@ func utf16DecodeBE(b []byte) string {
 
 // --- human readable sizes ----------------------------------------------------
 
-func formatBytes(n int64) string {
+func FormatBytes(n int64) string {
 	if n < 0 {
 		return fmt.Sprintf("%d B", n)
 	}
@@ -192,9 +188,9 @@ func formatBytes(n int64) string {
 	return fmt.Sprintf("%.1f %s", v, units[i])
 }
 
-// parseSize parses a size like "512MiB", "2G", "1024" (bytes). Suffixes are
+// ParseSize parses a size like "512MiB", "2G", "1024" (bytes). Suffixes are
 // binary (1024-based): B, K/KB/KiB, M/MB/MiB, G/GB/GiB, T/TB/TiB.
-func parseSize(s string) (int64, error) {
+func ParseSize(s string) (int64, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return 0, fmt.Errorf("empty size")

@@ -1,4 +1,4 @@
-package main
+package notwoe
 
 // ISO9660 reader: Primary Volume Descriptor, Joliet supplementary descriptors,
 // Rock Ridge (NM/CE) names, multi-extent files, El Torito boot catalog.
@@ -20,7 +20,7 @@ type isoExtent struct {
 
 type isoBackend struct {
 	f    *os.File
-	info isoInfo
+	info IsoInfo
 	/* chosen tree */
 	joliet      bool // a Joliet descriptor exists
 	useJoliet   bool // the chosen tree is the Joliet tree
@@ -119,12 +119,12 @@ func isJolietEscape(b []byte) bool {
 	return len(b) >= 3 && b[0] == 0x25 && b[1] == 0x2F && (b[2] == 0x40 || b[2] == 0x43 || b[2] == 0x45)
 }
 
-func (b *isoBackend) parseElTorito() (*elToritoInfo, error) {
+func (b *isoBackend) parseElTorito() (*ElToritoInfo, error) {
 	cat, err := b.readSectors(b.catalogLBA, 1)
 	if err != nil {
 		return nil, err
 	}
-	info := &elToritoInfo{CatalogLBA: b.catalogLBA}
+	info := &ElToritoInfo{CatalogLBA: b.catalogLBA}
 	if len(cat) < 64 {
 		return nil, fmt.Errorf("boot catalog too small")
 	}
@@ -138,7 +138,7 @@ func (b *isoBackend) parseElTorito() (*elToritoInfo, error) {
 		if off+32 > len(cat) {
 			return
 		}
-		e := elToritoEntry{
+		e := ElToritoEntry{
 			PlatformID:  plat,
 			Bootable:    cat[off] == 0x88,
 			MediaType:   cat[off+1],
@@ -164,7 +164,7 @@ func (b *isoBackend) parseElTorito() (*elToritoInfo, error) {
 		if n < 0 || n > 255 {
 			break
 		}
-		for i := 0; i < n; i++ {
+		for i := range n {
 			parseEntry(off+32+i*32, secPlatform, false)
 		}
 		off += 32 + n*32
@@ -444,7 +444,11 @@ func (b *isoBackend) parseDirectory(data []byte) ([]*dirRecord, error) {
 // emit an empty Joliet tree on UDF hybrid discs.
 func (b *isoBackend) listFiles() ([]SourceFile, error) {
 	files, err := b.walkTree(b.rootRecord)
-	if err == nil && len(files) > 0 {
+	// The alternate tree is worth trying when the chosen tree failed, is
+	// empty, or does not contain a Windows install image (some writers emit
+	// a partial Joliet tree on bridge discs, and vice versa).
+	needAlt := err != nil || len(files) == 0 || detectWindows(files).InstallImage == ""
+	if !needAlt {
 		return files, nil
 	}
 	var altRoot []byte
@@ -458,7 +462,7 @@ func (b *isoBackend) listFiles() ([]SourceFile, error) {
 		saved := b.useJoliet
 		b.useJoliet = altJoliet
 		altFiles, altErr := b.walkTree(altRoot)
-		if altErr == nil && len(altFiles) > len(files) {
+		if altErr == nil && (len(altFiles) > len(files) || detectWindows(altFiles).InstallImage != "") {
 			return altFiles, nil
 		}
 		b.useJoliet = saved

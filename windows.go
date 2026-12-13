@@ -1,4 +1,4 @@
-package main
+package notwoe
 
 // Windows mode (Rufus "standard installation" style):
 //   - Partition 1: FAT32 EFI System Partition with the UEFI/BIOS boot files
@@ -21,20 +21,20 @@ import (
 	"strings"
 )
 
-type windowsOptions struct {
+type WindowsOptions struct {
 	PartitionStyle string // "gpt" (default) or "mbr"
 	Label          string
 	ESPSize        int64 // bytes; 0 = auto (min 256 MiB)
 	Force          bool  // allow images that do not look like Windows install media
 	Verify         bool
-	Progress       *progressReporter
+	Progress       *ProgressReporter
 	VolumeID       uint32
-	DiskGUID       guid
+	DiskGUID       GUID
 }
 
-type windowsResult struct {
+type WindowsResult struct {
 	PartitionStyle string
-	Partitions     []partitionSpec
+	Partitions     []PartitionSpec
 	ESPBytes       int64
 	DataBytes      int64
 	InstallImage   string
@@ -43,8 +43,8 @@ type windowsResult struct {
 	Label          string
 }
 
-func randomGUID() guid {
-	var g guid
+func randomGUID() GUID {
+	var g GUID
 	if _, err := cryptorand.Read(g[:]); err != nil {
 		panic(fmt.Errorf("crypto/rand: %w", err))
 	}
@@ -53,7 +53,7 @@ func randomGUID() guid {
 	return g
 }
 
-func randomVolumeID() uint32 {
+func RandomVolumeID() uint32 {
 	var b [4]byte
 	if _, err := cryptorand.Read(b[:]); err != nil {
 		panic(fmt.Errorf("crypto/rand: %w", err))
@@ -65,7 +65,7 @@ type fileTracker struct {
 	h io.Writer // hash.Hash, set when Open is called
 }
 
-func trackedPlanFiles(src *source, files []SourceFile) ([]planFile, map[string]*fileTracker) {
+func trackedPlanFiles(src *Source, files []SourceFile) ([]planFile, map[string]*fileTracker) {
 	trackers := map[string]*fileTracker{}
 	var out []planFile
 	for _, sf := range files {
@@ -121,23 +121,23 @@ func sumFileSizes(files []SourceFile) int64 {
 	return n
 }
 
-// windowsLayout is a preflight computation shared by the CLI (for the
-// confirmation summary / device sizing) and writeWindowsImage.
-type windowsLayout struct {
-	label        string
+// WindowsLayout is a preflight computation shared by the CLI (for the
+// confirmation summary / device sizing) and WriteWindowsImage.
+type WindowsLayout struct {
+	Label        string
 	espFiles     []SourceFile
-	espSizeBytes int64
-	espSectors   uint64
-	dataSectors  uint64
-	dataStart    uint64
-	firstStart   uint64
-	espRequired  int64
-	dataRequired int64
-	totalSectors uint64
-	style        string
+	ESPSizeBytes int64
+	ESPSectors   uint64
+	DataSectors  uint64
+	DataStart    uint64
+	FirstStart   uint64
+	ESPRequired  int64
+	DataRequired int64
+	TotalSectors uint64
+	Style        string
 }
 
-func computeWindowsLayout(src *source, deviceSize int64, opts windowsOptions) (*windowsLayout, error) {
+func ComputeWindowsLayout(src *Source, deviceSize int64, opts WindowsOptions) (*WindowsLayout, error) {
 	style := strings.ToLower(opts.PartitionStyle)
 	if style == "" {
 		style = "gpt"
@@ -171,63 +171,84 @@ func computeWindowsLayout(src *source, deviceSize int64, opts windowsOptions) (*
 	if err != nil {
 		return nil, fmt.Errorf("planning data partition: %w", err)
 	}
-	espRequired := espPlan.requiredBytes()
-	dataRequired := dataPlan.requiredBytes()
+	ESPRequired := espPlan.requiredBytes()
+	DataRequired := dataPlan.requiredBytes()
 
 	if deviceSize <= 0 {
 		return nil, fmt.Errorf("device size unknown; for a new/empty regular file pass --device-size")
 	}
-	totalSectors := uint64(deviceSize) / 512
-	if style == "mbr" && totalSectors > 0xFFFFFFFF {
+	TotalSectors := uint64(deviceSize) / 512
+	if style == "mbr" && TotalSectors > 0xFFFFFFFF {
 		return nil, fmt.Errorf("device larger than 2 TiB cannot use MBR; use --partition-style gpt")
 	}
-	const firstStart = uint64(2048) // 1 MiB alignment
+	const FirstStart = uint64(2048) // 1 MiB alignment
 	var espSize int64
 	if opts.ESPSize > 0 {
 		espSize = opts.ESPSize
-		if espSize < espRequired {
-			return nil, fmt.Errorf("--esp-size %s is too small: ESP contents need at least %s", formatBytes(espSize), formatBytes(espRequired))
+		if espSize < ESPRequired {
+			return nil, fmt.Errorf("--esp-size %s is too small: ESP contents need at least %s", FormatBytes(espSize), FormatBytes(ESPRequired))
 		}
 	} else {
 		overhead := int64(40 << 20)
-		availForESP := deviceSize - dataRequired - overhead
+		availForESP := deviceSize - DataRequired - overhead
 		minESP := min(int64(256<<20), availForESP)
-		minESP = max(minESP, espRequired)
-		espSize = alignUpInt64(maxInt64(espRequired, minESP), 1<<20)
+		minESP = max(minESP, ESPRequired)
+		espSize = alignUpInt64(maxInt64(ESPRequired, minESP), 1<<20)
 	}
-	espSectors := uint64(espSize) / 512
-	espSize = int64(espSectors * 512)
-	dataStart := alignUpUint64(firstStart+espSectors, 2048)
+	ESPSectors := uint64(espSize) / 512
+	espSize = int64(ESPSectors * 512)
+	DataStart := alignUpUint64(FirstStart+ESPSectors, 2048)
 	var avail uint64
 	if style == "gpt" {
-		if totalSectors <= 33 {
-			return nil, fmt.Errorf("device too small (%s)", formatBytes(deviceSize))
+		if TotalSectors <= 33 {
+			return nil, fmt.Errorf("device too small (%s)", FormatBytes(deviceSize))
 		}
-		avail = (totalSectors - 33) - dataStart
+		avail = (TotalSectors - 33) - DataStart
 	} else {
-		if totalSectors <= dataStart {
-			return nil, fmt.Errorf("device too small (%s)", formatBytes(deviceSize))
+		if TotalSectors <= DataStart {
+			return nil, fmt.Errorf("device too small (%s)", FormatBytes(deviceSize))
 		}
-		avail = totalSectors - dataStart
+		avail = TotalSectors - DataStart
 	}
-	dataSectors := avail &^ 2047 // align down to 1 MiB
-	if int64(dataSectors*512) < dataRequired {
+	DataSectors := avail &^ 2047 // align down to 1 MiB
+	if int64(DataSectors*512) < DataRequired {
 		return nil, fmt.Errorf("device too small: Windows mode needs at least %s (ESP %s + data %s) but device is %s",
-			formatBytes(espSize+dataRequired), formatBytes(espSize), formatBytes(dataRequired), formatBytes(deviceSize))
+			FormatBytes(espSize+DataRequired), FormatBytes(espSize), FormatBytes(DataRequired), FormatBytes(deviceSize))
 	}
-	return &windowsLayout{
-		label:        label,
+	return &WindowsLayout{
+		Label:        label,
 		espFiles:     espFiles,
-		espSizeBytes: espSize,
-		espSectors:   espSectors,
-		dataSectors:  dataSectors,
-		dataStart:    dataStart,
-		firstStart:   firstStart,
-		espRequired:  espRequired,
-		dataRequired: dataRequired,
-		totalSectors: totalSectors,
-		style:        style,
+		ESPSizeBytes: espSize,
+		ESPSectors:   ESPSectors,
+		DataSectors:  DataSectors,
+		DataStart:    DataStart,
+		FirstStart:   FirstStart,
+		ESPRequired:  ESPRequired,
+		DataRequired: DataRequired,
+		TotalSectors: TotalSectors,
+		Style:        style,
 	}, nil
+}
+
+// SuggestedSizes estimates sensible ESP and total-device sizes for writing
+// this (Windows) image: the ESP is the larger of its FAT32 requirement and
+// 256 MiB, rounded up to a MiB; the device size adds the exFAT data
+// requirement and headroom, rounded up to a GiB. It is a planning estimate
+// for defaults in frontends — ComputeWindowsLayout remains authoritative.
+func SuggestedSizes(src *Source) (espBytes, deviceBytes int64, err error) {
+	espPlans, _ := trackedPlanFiles(src, espFilesForWindows(src.Files()))
+	espPlan, err := planFAT32(espPlans, fat32Options{Label: "SUGGESTED"})
+	if err != nil {
+		return 0, 0, fmt.Errorf("planning ESP: %w", err)
+	}
+	dataPlans, _ := trackedPlanFiles(src, src.Files())
+	dataPlan, err := planEXFAT(dataPlans, exfatOptions{Label: "SUGGESTED"})
+	if err != nil {
+		return 0, 0, fmt.Errorf("planning data partition: %w", err)
+	}
+	espBytes = alignUpInt64(maxInt64(espPlan.requiredBytes(), 256<<20), 1<<20)
+	deviceBytes = alignUpInt64(espBytes+dataPlan.requiredBytes()+(64<<20), 1<<30)
+	return espBytes, deviceBytes, nil
 }
 
 func maxInt64(a, b int64) int64 {
@@ -237,29 +258,29 @@ func maxInt64(a, b int64) int64 {
 	return b
 }
 
-// writeWindowsImage performs the full Windows-mode write (plans recomputed
+// WriteWindowsImage performs the full Windows-mode write (plans recomputed
 // internally so trackers capture hashes; layout preflighted first).
-func writeWindowsImage(src *source, dev *blockDevice, opts windowsOptions) (windowsResult, error) {
-	var res windowsResult
+func WriteWindowsImage(src *Source, dev *BlockDevice, opts WindowsOptions) (WindowsResult, error) {
+	var res WindowsResult
 	if opts.VolumeID == 0 {
-		opts.VolumeID = randomVolumeID()
+		opts.VolumeID = RandomVolumeID()
 	}
-	layout, err := computeWindowsLayout(src, dev.Size(), opts)
+	layout, err := ComputeWindowsLayout(src, dev.Size(), opts)
 	if err != nil {
 		return res, err
 	}
-	res.Label = layout.label
-	res.PartitionStyle = layout.style
+	res.Label = layout.Label
+	res.PartitionStyle = layout.Style
 	res.ESPBytes = sumFileSizes(layout.espFiles)
 	res.DataBytes = sumFileSizes(src.Files())
 
 	espPlans, espTrackers := trackedPlanFiles(src, layout.espFiles)
 	dataPlans, dataTrackers := trackedPlanFiles(src, src.Files())
-	espPlan, err := planFAT32(espPlans, fat32Options{Label: layout.label, VolumeID: opts.VolumeID, AllowSmall: dev.Size() > 0 && dev.Size() < 512<<20})
+	espPlan, err := planFAT32(espPlans, fat32Options{Label: layout.Label, VolumeID: opts.VolumeID, AllowSmall: dev.Size() > 0 && dev.Size() < 512<<20})
 	if err != nil {
 		return res, err
 	}
-	dataPlan, err := planEXFAT(dataPlans, exfatOptions{Label: layout.label, VolumeID: opts.VolumeID})
+	dataPlan, err := planEXFAT(dataPlans, exfatOptions{Label: layout.Label, VolumeID: opts.VolumeID})
 	if err != nil {
 		return res, err
 	}
@@ -272,8 +293,8 @@ func writeWindowsImage(src *source, dev *blockDevice, opts windowsOptions) (wind
 		prog.SetTotal(total)
 		prog.StartPhase("Writing EFI system partition (FAT32)", res.ESPBytes)
 	}
-	if err := writeFAT32(dev, int64(layout.firstStart*512), layout.espSectors, espPlan,
-		fat32Options{Label: layout.label, VolumeID: opts.VolumeID, AllowSmall: dev.Size() > 0 && dev.Size() < 512<<20},
+	if err := writeFAT32(dev, int64(layout.FirstStart*512), layout.ESPSectors, espPlan,
+		fat32Options{Label: layout.Label, VolumeID: opts.VolumeID, AllowSmall: dev.Size() > 0 && dev.Size() < 512<<20},
 		addProgress(prog)); err != nil {
 		return res, fmt.Errorf("writing ESP partition: %w", err)
 	}
@@ -281,8 +302,8 @@ func writeWindowsImage(src *source, dev *blockDevice, opts windowsOptions) (wind
 		prog.EndPhase()
 		prog.StartPhase("Writing data partition (exFAT)", res.DataBytes)
 	}
-	if err := writeEXFAT(dev, int64(layout.dataStart*512), layout.dataSectors, dataPlan,
-		exfatOptions{Label: layout.label, VolumeID: opts.VolumeID}, addProgress(prog)); err != nil {
+	if err := writeEXFAT(dev, int64(layout.DataStart*512), layout.DataSectors, dataPlan,
+		exfatOptions{Label: layout.Label, VolumeID: opts.VolumeID}, addProgress(prog)); err != nil {
 		return res, fmt.Errorf("writing data partition: %w", err)
 	}
 	if prog != nil {
@@ -291,12 +312,12 @@ func writeWindowsImage(src *source, dev *blockDevice, opts windowsOptions) (wind
 	// Partition table last.
 	parts := buildPartitionSpecs(layout)
 	res.Partitions = parts
-	if layout.style == "gpt" {
+	if layout.Style == "gpt" {
 		diskGUID := opts.DiskGUID
-		if diskGUID == (guid{}) {
+		if diskGUID == (GUID{}) {
 			diskGUID = randomGUID()
 		}
-		if err := writeGPT(dev, layout.totalSectors, diskGUID, parts); err != nil {
+		if err := writeGPT(dev, layout.TotalSectors, diskGUID, parts); err != nil {
 			return res, err
 		}
 	} else {
@@ -320,14 +341,14 @@ func writeWindowsImage(src *source, dev *blockDevice, opts windowsOptions) (wind
 		if prog != nil {
 			prog.StartPhase("Verifying EFI system partition", res.ESPBytes)
 		}
-		if err := verifyFATPartition(dev, int64(layout.firstStart*512), espHashes, prog); err != nil {
+		if err := verifyFATPartition(dev, int64(layout.FirstStart*512), espHashes, prog); err != nil {
 			return res, err
 		}
 		if prog != nil {
 			prog.EndPhase()
 			prog.StartPhase("Verifying data partition", res.DataBytes)
 		}
-		if err := verifyEXFATPartition(dev, int64(layout.dataStart*512), dataHashes, prog); err != nil {
+		if err := verifyEXFATPartition(dev, int64(layout.DataStart*512), dataHashes, prog); err != nil {
 			return res, err
 		}
 		if prog != nil {
@@ -338,38 +359,38 @@ func writeWindowsImage(src *source, dev *blockDevice, opts windowsOptions) (wind
 	return res, nil
 }
 
-func addProgress(p *progressReporter) func(int64) {
+func addProgress(p *ProgressReporter) func(int64) {
 	if p == nil {
 		return nil
 	}
 	return p.Add
 }
 
-func buildPartitionSpecs(l *windowsLayout) []partitionSpec {
-	var p1, p2 partitionSpec
-	if l.style == "gpt" {
-		p1 = partitionSpec{
+func buildPartitionSpecs(l *WindowsLayout) []PartitionSpec {
+	var p1, p2 PartitionSpec
+	if l.Style == "gpt" {
+		p1 = PartitionSpec{
 			Number: 1, Name: "EFI System", TypeGUID: guidESPSys, UniqueGUID: randomGUID(),
-			StartSector: l.firstStart, SectorCount: l.espSectors,
+			StartSector: l.FirstStart, SectorCount: l.ESPSectors,
 		}
-		p2 = partitionSpec{
-			Number: 2, Name: l.label, TypeGUID: guidBasicData, UniqueGUID: randomGUID(),
-			StartSector: l.dataStart, SectorCount: l.dataSectors,
+		p2 = PartitionSpec{
+			Number: 2, Name: l.Label, TypeGUID: guidBasicData, UniqueGUID: randomGUID(),
+			StartSector: l.DataStart, SectorCount: l.DataSectors,
 		}
 	} else {
-		p1 = partitionSpec{
+		p1 = PartitionSpec{
 			Number: 1, Name: "EFI System", TypeByte: 0xEF, Bootable: true,
-			StartSector: l.firstStart, SectorCount: l.espSectors,
+			StartSector: l.FirstStart, SectorCount: l.ESPSectors,
 		}
-		p2 = partitionSpec{
-			Number: 2, Name: l.label, TypeByte: 0x07,
-			StartSector: l.dataStart, SectorCount: l.dataSectors,
+		p2 = PartitionSpec{
+			Number: 2, Name: l.Label, TypeByte: 0x07,
+			StartSector: l.DataStart, SectorCount: l.DataSectors,
 		}
 	}
-	return []partitionSpec{p1, p2}
+	return []PartitionSpec{p1, p2}
 }
 
-func verifyFATPartition(dev *blockDevice, offset int64, expected map[string]string, prog *progressReporter) error {
+func verifyFATPartition(dev *BlockDevice, offset int64, expected map[string]string, prog *ProgressReporter) error {
 	fr, err := openFAT32(dev, offset)
 	if err != nil {
 		return fmt.Errorf("verifying ESP: %w", err)
@@ -412,7 +433,7 @@ func verifyFATPartition(dev *blockDevice, offset int64, expected map[string]stri
 	return nil
 }
 
-func verifyEXFATPartition(dev *blockDevice, offset int64, expected map[string]string, prog *progressReporter) error {
+func verifyEXFATPartition(dev *BlockDevice, offset int64, expected map[string]string, prog *ProgressReporter) error {
 	er, err := openEXFAT(dev, offset)
 	if err != nil {
 		return fmt.Errorf("verifying data partition: %w", err)
@@ -457,7 +478,7 @@ func verifyEXFATPartition(dev *blockDevice, offset int64, expected map[string]st
 
 type hashWriter struct {
 	h    io.Writer
-	prog *progressReporter
+	prog *ProgressReporter
 }
 
 func (w *hashWriter) Write(p []byte) (int, error) {

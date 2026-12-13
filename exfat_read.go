@@ -1,4 +1,4 @@
-package main
+package notwoe
 
 // exFAT reader used for post-write verification and tests.
 
@@ -160,7 +160,7 @@ func (er *exfatReader) ListFiles() ([]fsEntry, error) {
 			case 0x83: // volume label
 				cnt := min(int(e[1]), 11)
 				units := make([]uint16, cnt)
-				for i := 0; i < cnt; i++ {
+				for i := range cnt {
 					units[i] = u16le(e, 2+i*2)
 				}
 				er.label = string(utf16.Decode(units))
@@ -182,7 +182,7 @@ func (er *exfatReader) ListFiles() ([]fsEntry, error) {
 				startClu := u32le(s, 20)
 				size64 := u64le(s, 24)
 				units := make([]uint16, 0, nameLen)
-				for i := 0; i < numExt; i++ {
+				for i := range numExt {
 					ne := data[off+64+i*32 : off+96+i*32]
 					if ne[0] != 0xC1 {
 						continue

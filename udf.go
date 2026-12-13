@@ -1,4 +1,4 @@
-package main
+package notwoe
 
 // UDF (ECMA-167) reader: Anchor -> Volume Descriptor Sequence -> Logical
 // Volume Descriptor / Partition Descriptors -> File Set Descriptor (found by
@@ -7,7 +7,7 @@ package main
 // This is a read-only, best-effort implementation for the common UDF 1.02 /
 // 2.01 shapes found on Windows installation media (type-1 partition maps,
 // short/long/extended allocation descriptors, allocation-extent chaining).
-// If anything unexpected is encountered, openSource falls back to the
+// If anything unexpected is encountered, OpenSource falls back to the
 // ISO9660/Joliet view of the same disc.
 
 import (
@@ -33,7 +33,7 @@ type udfPartition struct {
 type udfBackend struct {
 	f          *os.File
 	blockSize  uint32
-	info       isoInfo
+	info       IsoInfo
 	partitions map[uint16]udfPartition // by partition number (from PartitionDescriptor)
 	partByRef  map[uint16]udfPartition // by partition-map index (partition reference)
 	feCache    map[string]*udfFileEntry
@@ -57,7 +57,7 @@ func tagChecksumOK(b []byte, expectedLoc uint32, checkLoc bool) bool {
 		return false
 	}
 	var sum byte
-	for i := 0; i < 16; i++ {
+	for i := range 16 {
 		if i == 4 {
 			continue
 		}
@@ -274,7 +274,7 @@ func (u *udfBackend) findRootICB() (lbAddr, bool) {
 	}
 	for _, c := range cands {
 		scan := min(c.part.length, 4096)
-		for lbn := uint32(0); lbn < scan; lbn++ {
+		for lbn := range scan {
 			blk, err := u.readBlock(c.part.start + lbn)
 			if err != nil {
 				break
@@ -435,7 +435,7 @@ func (u *udfBackend) parseAllocDescs(ads []byte, adType byte, baseRef uint16, de
 		case 2:
 			// Extended AD (18 bytes): extLength(0), recordedLength(4),
 			// informationLength(8), extLocation lb_addr{block(12), ref(16)}.
-			infoLen := int64(u32le(ads, offset+8) & 0x3FFFFFFF)
+			infoLen := int64(u32le(ads, offset+8))
 			locBlock := u32le(ads, offset+12)
 			locRef := u16le(ads, offset+16)
 			if extType == 3 {
@@ -611,6 +611,64 @@ func decodeUDFName(fid []byte) string {
 	return strings.Trim(s, "\x00")
 }
 
+type fidRecord struct {
+	name     string
+	chars    byte
+	icb      lbAddr
+	isParent bool
+}
+
+// parseFIDStream parses a UDF directory data stream. FIDs are packed
+// back-to-back (each padded to a 4-byte boundary) and may cross logical
+// block boundaries. Some writers instead zero-pad to the next block
+// boundary mid-stream; that padding is skipped.
+func parseFIDStream(data []byte, blockSize uint32) ([]fidRecord, error) {
+	if blockSize == 0 {
+		blockSize = 2048
+	}
+	var out []fidRecord
+	for off := 0; off < len(data); {
+		if off+38 > len(data) {
+			break // trailing padding shorter than a header
+		}
+		if tagID(data[off:]) != 257 {
+			blkEnd := min(((off/int(blockSize))+1)*int(blockSize), len(data))
+			if allZeroBytes(data[off:blkEnd]) {
+				off = blkEnd
+				continue
+			}
+			return nil, fmt.Errorf("unexpected tag %d at directory offset %d", tagID(data[off:]), off)
+		}
+		chars := data[off+18]
+		lFI := int(data[off+19])
+		lIU := int(u16le(data, off+36))
+		entLen := 38 + lIU + lFI
+		padded := (entLen + 3) &^ 3
+		if off+padded > len(data) {
+			return nil, fmt.Errorf("file identifier overruns directory data at offset %d", off)
+		}
+		_, icb := parseLongAD(data, off+20)
+		nameStart := off + 38 + lIU
+		out = append(out, fidRecord{
+			name:     decodeUDFName(data[nameStart : nameStart+lFI]),
+			chars:    chars,
+			icb:      icb,
+			isParent: lFI == 0 || chars&0x08 != 0,
+		})
+		off += padded
+	}
+	return out, nil
+}
+
+func allZeroBytes(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (u *udfBackend) listFiles() ([]SourceFile, error) {
 	root, ok := u.rootICB, u.rootFound
 	if !ok {
@@ -640,62 +698,53 @@ func (u *udfBackend) listFiles() ([]SourceFile, error) {
 		if !fe.isDir {
 			return fmt.Errorf("UDF ICB %s is not a directory", key)
 		}
-		// Parse FIDs block by block.
-		totalBlocks := (fe.infoLen + int64(u.blockSize) - 1) / int64(u.blockSize)
-		for blkIdx := int64(0); blkIdx < totalBlocks; blkIdx++ {
-			data, err := u.readSegmentRange(fe.segments, blkIdx*int64(u.blockSize), int64(u.blockSize))
-			if err != nil {
-				return err
+		// Parse the directory as a continuous FID stream: entries are
+		// padded to 4-byte boundaries and may cross logical block
+		// boundaries (oscdimg does this; restarting at each block would
+		// lose every entry after the first straddling FID).
+		if fe.infoLen < 0 || fe.infoLen > 64<<20 {
+			return fmt.Errorf("UDF directory %s has implausible size %d", key, fe.infoLen)
+		}
+		data, err := u.readSegmentRange(fe.segments, 0, fe.infoLen)
+		if err != nil {
+			return err
+		}
+		entries, err := parseFIDStream(data, u.blockSize)
+		if err != nil {
+			return fmt.Errorf("parsing UDF directory %s: %w", key, err)
+		}
+		for _, ent := range entries {
+			if ent.chars&0x04 != 0 { // deleted
+				continue
 			}
-			off := 0
-			for off+38 <= len(data) {
-				if tagID(data[off:]) != 257 {
-					break
-				}
-				chars := data[off+18]
-				lFI := int(data[off+19])
-				lIU := int(u16le(data, off+36))
-				entLen := 38 + lIU + lFI
-				padded := (entLen + 3) &^ 3
-				if off+padded > len(data) {
-					return fmt.Errorf("UDF file identifier overruns block")
-				}
-				if chars&0x04 != 0 { // deleted
-					off += padded
-					continue
-				}
-				_, childICB := parseLongAD(data, off+20)
-				nameStart := off + 38 + lIU
-				nameBytes := data[nameStart : nameStart+lFI]
-				name := decodeUDFName(nameBytes)
-				isParentEntry := lFI == 0 || chars&0x08 != 0
-				off += padded
-				if isParentEntry || name == "" || name == "." || name == ".." {
-					continue
-				}
-				// Resolve child entry (skip system stream dirs etc).
-				childFE, err := u.readFileEntry(childICB)
-				if err != nil {
-					continue // unreadable entries are skipped; ISO view remains as fallback overall if this was wrong
-				}
-				if childFE.fileType != 4 && childFE.fileType != 5 {
-					continue
-				}
-				childPath := name
-				if prefix != "" {
-					childPath = prefix + "/" + name
-				}
-				files = append(files, SourceFile{
-					Path:    childPath,
-					Size:    childFE.infoLen,
-					IsDir:   childFE.isDir,
-					ModTime: childFE.modTime,
-					ref:     childICB,
-				})
-				if childFE.isDir && chars&0x10 == 0 {
-					if err := walk(childICB, childPath, depth+1); err != nil {
-						return err
-					}
+			if ent.isParent || ent.name == "" || ent.name == "." || ent.name == ".." {
+				continue
+			}
+			childFE, err := u.readFileEntry(ent.icb)
+			if err != nil {
+				// Do not silently drop the entry: a partial listing
+				// missing e.g. sources/install.wim would be chosen
+				// over the ISO view and break Windows detection.
+				// Failing the walk lets OpenSource fall back to ISO.
+				return fmt.Errorf("reading UDF entry %q: %w", ent.name, err)
+			}
+			if childFE.fileType != 4 && childFE.fileType != 5 {
+				continue
+			}
+			childPath := ent.name
+			if prefix != "" {
+				childPath = prefix + "/" + ent.name
+			}
+			files = append(files, SourceFile{
+				Path:    childPath,
+				Size:    childFE.infoLen,
+				IsDir:   childFE.isDir,
+				ModTime: childFE.modTime,
+				ref:     ent.icb,
+			})
+			if childFE.isDir && ent.chars&0x10 == 0 {
+				if err := walk(ent.icb, childPath, depth+1); err != nil {
+					return err
 				}
 			}
 		}

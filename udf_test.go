@@ -1,7 +1,8 @@
-package main
+package notwoe
 
 import (
 	"bytes"
+	"os"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -18,7 +19,7 @@ func udfTag(id uint16, loc uint32) []byte {
 	put16le(b, 2, 2)
 	put32le(b, 12, loc)
 	var sum byte
-	for i := 0; i < 16; i++ {
+	for i := range 16 {
 		if i == 4 {
 			continue
 		}
@@ -158,9 +159,9 @@ func buildUDFImage(t *testing.T) []byte {
 func TestUDFSynthetic(t *testing.T) {
 	img := buildUDFImage(t)
 	p := writeTempImage(t, "synth-udf.iso", img)
-	src, err := openSource(p)
+	src, err := OpenSource(p)
 	if err != nil {
-		t.Fatalf("openSource: %v", err)
+		t.Fatalf("OpenSource: %v", err)
 	}
 	defer src.Close()
 	if !src.info.UsedUDF {
@@ -187,16 +188,89 @@ func TestUDFSynthetic(t *testing.T) {
 	}
 }
 
+func TestUDFListFilesErrorsOnUnreadableEntry(t *testing.T) {
+	img := buildUDFImage(t)
+	// Corrupt the DATA.BIN file-entry tag (partition block 10, absolute
+	// block 100+10 in the builder layout). The walk must fail loudly so
+	// OpenSource falls back to the ISO view instead of silently dropping
+	// the entry from an otherwise "successful" partial listing.
+	img[(100+10)*2048] ^= 0xFF
+	p := writeTempImage(t, "udf-corrupt.iso", img)
+	f, err := os.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	udfb, err := tryUDF(f)
+	if err != nil {
+		t.Fatalf("tryUDF: %v", err)
+	}
+	if _, err := udfb.listFiles(); err == nil {
+		t.Fatalf("expected listFiles error for unreadable DATA.BIN entry")
+	}
+}
+
+// Regression: FIDs may cross logical block boundaries (oscdimg packs the
+// directory as a continuous stream). A per-block parser loses every entry
+// after the first straddling FID — on a real modified Win11 ISO that hid
+// sources/install.wim and made Auto mode fall back to DD.
+func TestParseFIDStreamCrossingBlockBoundary(t *testing.T) {
+	filler := func(nameLen int, icb uint32) []byte {
+		name := strings.Repeat("A", nameLen-4) + ".TXT"
+		return udfFID(0, name, false, icb)
+	}
+	var stream []byte
+	stream = append(stream, filler(42, 100)...) // 124 bytes
+	for len(stream) < 2044 {
+		stream = append(stream, filler(44, uint32(100+len(stream)))...)
+	}
+	if len(stream) != 2044 {
+		t.Fatalf("test construction: filler stream is %d bytes, want 2044", len(stream))
+	}
+	target := udfFID(0, "INSTALL.WIM", false, 4242)
+	if 2044+len(target) <= 2048 {
+		t.Fatalf("test construction: target FID does not cross the block boundary")
+	}
+	stream = append(stream, target...)
+
+	entries, err := parseFIDStream(stream, 2048)
+	if err != nil {
+		t.Fatalf("parseFIDStream: %v", err)
+	}
+	last := entries[len(entries)-1]
+	if last.name != "INSTALL.WIM" || last.icb.block != 4242 {
+		t.Errorf("last entry = %+v, want INSTALL.WIM@4242", last)
+	}
+	if len(entries) < 10 {
+		t.Errorf("parsed only %d entries, want fillers + target", len(entries))
+	}
+}
+
+func TestParseFIDStreamBlockPadding(t *testing.T) {
+	// Writers that zero-pad to block boundaries mid-stream (e.g. pycdlib)
+	// must also parse correctly.
+	stream := udfFID(0, "FIRST.TXT", false, 7)
+	stream = append(stream, make([]byte, 2048-len(stream))...)
+	stream = append(stream, udfFID(0, "SECOND.TXT", false, 8)...)
+	entries, err := parseFIDStream(stream, 2048)
+	if err != nil {
+		t.Fatalf("parseFIDStream: %v", err)
+	}
+	if len(entries) != 2 || entries[0].name != "FIRST.TXT" || entries[1].name != "SECOND.TXT" {
+		t.Errorf("entries = %+v, want FIRST.TXT + SECOND.TXT", entries)
+	}
+}
+
 func TestUDFMalformedNoPanic(t *testing.T) {
 	img := buildUDFImage(t)
 	// Corrupt the anchor sector: there is no ISO9660 fallback view in this
 	// image and no backup anchor, so opening must fail cleanly (no panic).
 	b := append([]byte(nil), img...)
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		b[16*2048+i%2048] = 0xFF
 	}
 	p := writeTempImage(t, "bad-udf.iso", b)
-	src, err := openSource(p)
+	src, err := OpenSource(p)
 	if err == nil {
 		src.Close()
 		t.Fatalf("expected error for corrupted UDF image")

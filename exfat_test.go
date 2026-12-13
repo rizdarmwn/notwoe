@@ -1,4 +1,4 @@
-package main
+package notwoe
 
 import (
 	"bytes"
@@ -139,7 +139,7 @@ func TestEXFATUpcaseTable(t *testing.T) {
 		}
 	}
 	// Every entry must either be identity(0) or the correct upper-case.
-	for i := 0; i < 65536; i++ {
+	for i := range 65536 {
 		v := tbl[i]
 		if v == 0 {
 			v = uint16(i)

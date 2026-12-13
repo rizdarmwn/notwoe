@@ -1,4 +1,4 @@
-package main
+package notwoe
 
 import (
 	"fmt"
@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-type deviceInfo struct {
+type DeviceInfo struct {
 	Name      string `json:"name"`
 	Path      string `json:"path"`
 	Size      int64  `json:"size_bytes"`
@@ -24,8 +24,8 @@ type mountInfo struct {
 	Target string
 }
 
-// blockDevice wraps an opened block device or regular file used as a disk image.
-type blockDevice struct {
+// BlockDevice wraps an opened block device or regular file used as a disk image.
+type BlockDevice struct {
 	file      *os.File
 	path      string
 	size      int64
@@ -34,15 +34,20 @@ type blockDevice struct {
 	info      os.FileInfo
 }
 
-func (d *blockDevice) ReadAt(p []byte, off int64) (int, error)  { return d.file.ReadAt(p, off) }
-func (d *blockDevice) WriteAt(p []byte, off int64) (int, error) { return d.file.WriteAt(p, off) }
-func (d *blockDevice) Sync() error                              { return d.file.Sync() }
-func (d *blockDevice) Close() error                             { return d.file.Close() }
-func (d *blockDevice) Size() int64                              { return d.size }
+func (d *BlockDevice) ReadAt(p []byte, off int64) (int, error)  { return d.file.ReadAt(p, off) }
+func (d *BlockDevice) WriteAt(p []byte, off int64) (int, error) { return d.file.WriteAt(p, off) }
+func (d *BlockDevice) Sync() error                              { return d.file.Sync() }
+func (d *BlockDevice) Close() error                             { return d.file.Close() }
+func (d *BlockDevice) Size() int64                              { return d.size }
+func (d *BlockDevice) Path() string                             { return d.path }
+
+// IsRegular reports whether the device is a regular file (a disk image)
+// rather than a physical block device.
+func (d *BlockDevice) IsRegular() bool { return d.isRegular }
 
 // OpenBlockDevice opens path read-write. If create is true a missing regular
 // file is created (size 0); the caller is responsible for sizing it.
-func openBlockDevice(devPath string, create bool) (*blockDevice, error) {
+func OpenBlockDevice(devPath string, create bool) (*BlockDevice, error) {
 	info, statErr := os.Stat(devPath)
 	created := false
 	if statErr != nil {
@@ -76,7 +81,7 @@ func openBlockDevice(devPath string, create bool) (*blockDevice, error) {
 		f.Close()
 		return nil, fmt.Errorf("%s: cannot determine size: %w", devPath, err)
 	}
-	return &blockDevice{file: f, path: devPath, size: size, isRegular: isReg, created: created, info: info}, nil
+	return &BlockDevice{file: f, path: devPath, size: size, isRegular: isReg, created: created, info: info}, nil
 }
 
 // determineDeviceSize uses platform ioctls for block devices and falls back
@@ -97,10 +102,10 @@ func determineDeviceSize(f *os.File, isRegular bool) (int64, error) {
 	return end, nil
 }
 
-// resizeRegular truncates/extends a regular-file device to size bytes.
-func (d *blockDevice) resizeRegular(size int64) error {
+// ResizeRegular truncates/extends a regular-file device to size bytes.
+func (d *BlockDevice) ResizeRegular(size int64) error {
 	if !d.isRegular {
-		return fmt.Errorf("resizeRegular called on non-regular device %s", d.path)
+		return fmt.Errorf("ResizeRegular called on non-regular device %s", d.path)
 	}
 	if err := d.file.Truncate(size); err != nil {
 		return err
@@ -109,15 +114,15 @@ func (d *blockDevice) resizeRegular(size int64) error {
 	return nil
 }
 
-func isBlockDeviceInfo(info os.FileInfo) bool {
+func IsBlockDeviceInfo(info os.FileInfo) bool {
 	return info.Mode()&os.ModeDevice != 0 && info.Mode()&os.ModeCharDevice == 0
 }
 
-func isCharDeviceInfo(info os.FileInfo) bool {
+func IsCharDeviceInfo(info os.FileInfo) bool {
 	return info.Mode()&os.ModeCharDevice != 0
 }
 
-func samePathFile(a, b string) bool {
+func SamePathFile(a, b string) bool {
 	aa, err1 := filepath.Abs(a)
 	bb, err2 := filepath.Abs(b)
 	if err1 == nil && err2 == nil && aa == bb {
@@ -174,9 +179,9 @@ func mountContainsRoot(mounts []mountInfo) bool {
 	return false
 }
 
-// checkDeviceSafety refuses to write to a mounted device (or, without
+// CheckDeviceSafety refuses to write to a mounted device (or, without
 // forceSystem, to the disk containing the root filesystem).
-func checkDeviceSafety(devPath string, isRegular bool, force, forceSystem bool) error {
+func CheckDeviceSafety(devPath string, isRegular bool, force, forceSystem bool) error {
 	if isRegular {
 		return nil
 	}
@@ -201,9 +206,9 @@ func checkDeviceSafety(devPath string, isRegular bool, force, forceSystem bool) 
 	return nil
 }
 
-// probeDeviceSize opens a device read-only to determine its size without
+// ProbeDeviceSize opens a device read-only to determine its size without
 // requiring write access yet.
-func probeDeviceSize(devPath string) (int64, error) {
+func ProbeDeviceSize(devPath string) (int64, error) {
 	f, err := os.OpenFile(devPath, os.O_RDONLY, 0)
 	if err != nil {
 		return 0, err
@@ -220,14 +225,14 @@ func probeDeviceSize(devPath string) (int64, error) {
 // write (see rereadPartitionsOS in the per-OS files: BLKRREREAD on Linux,
 // storage rescan on Windows/macOS, sync elsewhere). Best effort only — the
 // write itself has already been synced by the caller.
-func rereadPartitions(d *blockDevice) {
+func rereadPartitions(d *BlockDevice) {
 	if d == nil || d.file == nil {
 		return
 	}
 	rereadPartitionsOS(d.file)
 }
 
-func isTerminalFile(f *os.File) bool {
+func IsTerminalFile(f *os.File) bool {
 	if f == nil {
 		return false
 	}

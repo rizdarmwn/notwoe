@@ -1,7 +1,8 @@
-package main
+package notwoe
 
 import (
 	"bytes"
+	"github.com/rizdarmwn/notwoe/internal/testimage"
 	"io"
 	"os"
 	"path/filepath"
@@ -9,7 +10,7 @@ import (
 	"testing"
 )
 
-func windowsISOFiles() ([]isoTestFile, map[string][]byte) {
+func windowsISOFiles() ([]testimage.File, map[string][]byte) {
 	contents := map[string][]byte{
 		"efi/boot/bootx64.efi":   patternBytes(31, 20_000),
 		"efi/microsoft/boot/bcd": []byte("BCD-STORE"),
@@ -21,14 +22,14 @@ func windowsISOFiles() ([]isoTestFile, map[string][]byte) {
 		"setup.exe":              []byte("SETUP-ROOT"),
 		"boot/boot.sdi":          patternBytes(34, 3000),
 	}
-	var files []isoTestFile
+	var files []testimage.File
 	for p, data := range contents {
-		files = append(files, isoTestFile{Path: p, Data: data})
+		files = append(files, testimage.File{Path: p, Data: data})
 	}
 	return files, contents
 }
 
-func makeDeviceFile(t *testing.T, size int64) (*blockDevice, string) {
+func makeDeviceFile(t *testing.T, size int64) (*BlockDevice, string) {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "disk.img")
 	f, err := os.Create(p)
@@ -39,7 +40,7 @@ func makeDeviceFile(t *testing.T, size int64) (*blockDevice, string) {
 		t.Fatal(err)
 	}
 	f.Close()
-	dev, err := openBlockDevice(p, false)
+	dev, err := OpenBlockDevice(p, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,9 +50,9 @@ func makeDeviceFile(t *testing.T, size int64) (*blockDevice, string) {
 
 func TestWindowsModeGPT(t *testing.T) {
 	isoFiles, contents := windowsISOFiles()
-	img := buildISO(t, isoFiles, "WINTEST", true, true)
+	img := testimage.Build(isoFiles, "WINTEST", true, true)
 	isoPath := writeTempImage(t, "win.iso", img)
-	src, err := openSource(isoPath)
+	src, err := OpenSource(isoPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,13 +61,13 @@ func TestWindowsModeGPT(t *testing.T) {
 		t.Fatalf("windows detection failed: %+v", src.info.Windows)
 	}
 	dev, devPath := makeDeviceFile(t, 2<<30)
-	res, err := writeWindowsImage(src, dev, windowsOptions{
+	res, err := WriteWindowsImage(src, dev, WindowsOptions{
 		PartitionStyle: "gpt",
 		Verify:         true,
 		VolumeID:       0x11112222,
 	})
 	if err != nil {
-		t.Fatalf("writeWindowsImage: %v", err)
+		t.Fatalf("WriteWindowsImage: %v", err)
 	}
 	if !res.Verified {
 		t.Fatalf("expected verification to pass")
@@ -82,9 +83,9 @@ func TestWindowsModeGPT(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer raw.Close()
-	parts, _, err := readGPT(raw, uint64(2<<30)/512)
+	parts, _, err := ReadGPT(raw, uint64(2<<30)/512)
 	if err != nil {
-		t.Fatalf("readGPT: %v", err)
+		t.Fatalf("ReadGPT: %v", err)
 	}
 	if len(parts) != 2 {
 		t.Fatalf("got %d partitions", len(parts))
@@ -163,22 +164,22 @@ func TestWindowsModeGPT(t *testing.T) {
 
 func TestWindowsModeMBR(t *testing.T) {
 	isoFiles, _ := windowsISOFiles()
-	img := buildISO(t, isoFiles, "WINTEST", true, false)
+	img := testimage.Build(isoFiles, "WINTEST", true, false)
 	isoPath := writeTempImage(t, "win.iso", img)
-	src, err := openSource(isoPath)
+	src, err := OpenSource(isoPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer src.Close()
 	dev, devPath := makeDeviceFile(t, 1<<30)
-	res, err := writeWindowsImage(src, dev, windowsOptions{
+	res, err := WriteWindowsImage(src, dev, WindowsOptions{
 		PartitionStyle: "mbr",
 		ESPSize:        128 << 20,
 		Verify:         true,
 		VolumeID:       0x33334444,
 	})
 	if err != nil {
-		t.Fatalf("writeWindowsImage MBR: %v", err)
+		t.Fatalf("WriteWindowsImage MBR: %v", err)
 	}
 	if len(res.Partitions) != 2 || res.Partitions[0].TypeByte != 0xEF || !res.Partitions[0].Bootable {
 		t.Errorf("MBR p1 mismatch: %+v", res.Partitions)
@@ -188,9 +189,9 @@ func TestWindowsModeMBR(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer raw.Close()
-	parts, err := readMBR(raw)
+	parts, err := ReadMBR(raw)
 	if err != nil {
-		t.Fatalf("readMBR: %v", err)
+		t.Fatalf("ReadMBR: %v", err)
 	}
 	if len(parts) != 2 || parts[0].TypeByte != 0xEF || parts[1].TypeByte != 0x07 {
 		t.Fatalf("MBR readback mismatch %+v", parts)
@@ -198,9 +199,9 @@ func TestWindowsModeMBR(t *testing.T) {
 }
 
 func TestWindowsModeRejectsNonWindows(t *testing.T) {
-	img := buildISO(t, []isoTestFile{{Path: "README.TXT", Data: []byte("hello linux")}}, "LINUXVOL", true, false)
+	img := testimage.Build([]testimage.File{{Path: "README.TXT", Data: []byte("hello linux")}}, "LINUXVOL", true, false)
 	isoPath := writeTempImage(t, "linux.iso", img)
-	src, err := openSource(isoPath)
+	src, err := OpenSource(isoPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +211,7 @@ func TestWindowsModeRejectsNonWindows(t *testing.T) {
 	if _, err := dev.file.WriteAt(bytes.Repeat([]byte{0xAB}, 4096), 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := writeWindowsImage(src, dev, windowsOptions{PartitionStyle: "gpt", Verify: false}); err == nil {
+	if _, err := WriteWindowsImage(src, dev, WindowsOptions{PartitionStyle: "gpt", Verify: false}); err == nil {
 		t.Fatalf("expected rejection of non-Windows image")
 	}
 	raw, _ := os.ReadFile(devPath)
@@ -218,21 +219,21 @@ func TestWindowsModeRejectsNonWindows(t *testing.T) {
 		t.Errorf("device was modified despite rejection")
 	}
 	// With Force it should succeed (ESP will be minimal).
-	if _, err := writeWindowsImage(src, dev, windowsOptions{PartitionStyle: "gpt", Verify: false, Force: true}); err != nil {
+	if _, err := WriteWindowsImage(src, dev, WindowsOptions{PartitionStyle: "gpt", Verify: false, Force: true}); err != nil {
 		t.Fatalf("forced non-windows write failed: %v", err)
 	}
 }
 
 func TestWindowsModeDeviceTooSmall(t *testing.T) {
 	// A 20 MiB install.wim cannot fit on a 16 MiB device in windows mode.
-	isoFiles := []isoTestFile{
+	isoFiles := []testimage.File{
 		{Path: "efi/boot/bootx64.efi", Data: []byte("EFI")},
 		{Path: "sources/boot.wim", Data: []byte("BOOTWIM")},
 		{Path: "sources/install.wim", Data: patternBytes(77, 20<<20)},
 	}
-	img := buildISO(t, isoFiles, "WINTEST", true, false)
+	img := testimage.Build(isoFiles, "WINTEST", true, false)
 	isoPath := writeTempImage(t, "win.iso", img)
-	src, err := openSource(isoPath)
+	src, err := OpenSource(isoPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +242,7 @@ func TestWindowsModeDeviceTooSmall(t *testing.T) {
 	if _, err := dev.file.WriteAt(bytes.Repeat([]byte{0xCD}, 2048), 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := writeWindowsImage(src, dev, windowsOptions{PartitionStyle: "gpt"}); err == nil {
+	if _, err := WriteWindowsImage(src, dev, WindowsOptions{PartitionStyle: "gpt"}); err == nil {
 		t.Fatalf("expected device-too-small error")
 	}
 	raw, _ := os.ReadFile(devPath)

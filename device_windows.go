@@ -1,6 +1,6 @@
 //go:build windows
 
-package main
+package notwoe
 
 import (
 	"encoding/csv"
@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-func listDevicesPlatform() ([]deviceInfo, error) {
+func ListDevices() ([]DeviceInfo, error) {
 	out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
 		"Get-Disk | Select-Object Number,FriendlyName,SerialNumber,Size,BusType,IsSystem,IsBoot | ConvertTo-Csv -NoTypeInformation").Output()
 	if err != nil {
@@ -20,7 +20,7 @@ func listDevicesPlatform() ([]deviceInfo, error) {
 	return parsePowerShellDiskCSV(string(out))
 }
 
-func parsePowerShellDiskCSV(text string) ([]deviceInfo, error) {
+func parsePowerShellDiskCSV(text string) ([]DeviceInfo, error) {
 	r := csv.NewReader(strings.NewReader(text))
 	r.FieldsPerRecord = -1
 	rows, err := r.ReadAll()
@@ -40,7 +40,7 @@ func parsePowerShellDiskCSV(text string) ([]deviceInfo, error) {
 		}
 		return ""
 	}
-	var out []deviceInfo
+	var out []DeviceInfo
 	for _, row := range rows[1:] {
 		num, err := strconv.Atoi(get(row, "Number"))
 		if err != nil {
@@ -48,7 +48,7 @@ func parsePowerShellDiskCSV(text string) ([]deviceInfo, error) {
 		}
 		size, _ := strconv.ParseInt(get(row, "Size"), 10, 64)
 		bus := get(row, "BusType")
-		out = append(out, deviceInfo{
+		out = append(out, DeviceInfo{
 			Name:      fmt.Sprintf("PhysicalDrive%d", num),
 			Path:      fmt.Sprintf(`\\.\PhysicalDrive%d`, num),
 			Size:      size,

@@ -1,4 +1,4 @@
-package main
+package notwoe
 
 // FAT32 reader used for post-write verification and tests.
 
