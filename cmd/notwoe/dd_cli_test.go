@@ -47,6 +47,70 @@ func TestDDCLIEndToEnd(t *testing.T) {
 	}
 }
 
+func TestWriteCLIBulkRepeatedDevice(t *testing.T) {
+	data := patternBytesCLI(47, 300_001)
+	srcPath := writeTempCLI(t, "in.iso", data)
+	mkDev := func(name string) string {
+		p := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(p, make([]byte, 2<<20), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	dev1, dev2 := mkDev("d1.img"), mkDev("d2.img")
+	var stdout bytes.Buffer
+	// Repeated --device (and its -d alias) form the bulk list; a repeat
+	// of dev1 is deduped, so this is a 2-device bulk write.
+	code := run([]string{"write", "--image", srcPath, "--device", dev1, "-d", dev2, "--device", dev1, "--mode", "dd", "--yes"},
+		bytes.NewReader(nil), &stdout, ioDiscard{})
+	if code != 0 {
+		t.Fatalf("bulk write exit=%d stdout=%s", code, stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "Bulk write: 2 of 2 devices succeeded") {
+		t.Errorf("bulk summary missing:\n%s", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "✓ "+dev1+" — done") || !strings.Contains(stdout.String(), "✓ "+dev2+" — done") {
+		t.Errorf("per-device done lines missing:\n%s", stdout.String())
+	}
+	for _, dev := range []string{dev1, dev2} {
+		got, err := os.ReadFile(dev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got[:len(data)], data) {
+			t.Errorf("%s: bulk contents mismatch", dev)
+		}
+	}
+}
+
+func TestWriteCLIBulkPreflightAbortsAll(t *testing.T) {
+	data := patternBytesCLI(48, 300_001)
+	srcPath := writeTempCLI(t, "in.iso", data)
+	mkSentinel := func(name string, size int, b byte) string {
+		p := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(p, bytes.Repeat([]byte{b}, size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	devGood := mkSentinel("good.img", 2<<20, 0x11)
+	devSmall := mkSentinel("small.img", 64<<10, 0x22) // undersized for DD without --force
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"write", "--image", srcPath, "--device", devGood, "--device", devSmall, "--mode", "dd", "--yes"},
+		bytes.NewReader(nil), &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected bulk preflight failure, exit=0 stdout=%s", stdout.String())
+	}
+	// Nothing was written: the good device's sentinel is intact.
+	got, _ := os.ReadFile(devGood)
+	if !bytes.Equal(got, bytes.Repeat([]byte{0x11}, 2<<20)) {
+		t.Errorf("first device was modified despite later preflight failure")
+	}
+	if !strings.Contains(stderr.String()+stdout.String(), "stopped before writing anything") {
+		t.Errorf("missing preflight-abort message:\nstdout=%s\nstderr=%s", stdout.String(), stderr.String())
+	}
+}
+
 type ioDiscard struct{}
 
 func (ioDiscard) Write(p []byte) (int, error) { return len(p), nil }

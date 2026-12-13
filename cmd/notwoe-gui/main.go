@@ -138,6 +138,7 @@ func formatSizeInput(n int64) string {
 type guiApp struct {
 	win            *mygo.Window
 	pendingAuthReq *writeRequest // set while the auth dialog is open (main thread only)
+	pendingBulk    *bulkPending  // bulk devices awaiting elevation (main thread only)
 
 	// Injectable dependencies (tests replace these).
 	listDevices func() ([]notwoe.DeviceInfo, error)
@@ -182,6 +183,10 @@ type guiApp struct {
 	// Per-field validation errors ("" = valid), shown under the size
 	// fields and used to focus the first offending field.
 	advancedOpen   *ui.Signal[bool] // "Advanced options" spoiler, closed by default
+	bulkMode       *ui.Signal[bool]
+	bulkTargets    *ui.Signal[[]string] // checked bulk-write device paths, in order
+	bulkManual     *ui.Signal[string]   // typed disk-image path staging in bulk mode
+	bulkChecks     map[string]*ui.Signal[bool]
 	helpOpen       *ui.Signal[bool] // footer Help dialog
 	espSizeErr     *ui.Signal[string]
 	espClusterErr  *ui.Signal[string]
@@ -242,6 +247,10 @@ func newApp() *guiApp {
 		status:         ui.NewSignal(""), // readiness line leads at rest; status carries operation outcomes
 		statusKind:     ui.NewSignal(0),
 		advancedOpen:   ui.NewSignal(false),
+		bulkMode:       ui.NewSignal(false),
+		bulkManual:     ui.NewSignal(""),
+		bulkChecks:     make(map[string]*ui.Signal[bool]),
+		bulkTargets:    ui.NewSignalFunc[[]string](nil, slices.Equal),
 		helpOpen:       ui.NewSignal(false),
 		espSizeErr:     ui.NewSignal(""),
 		espClusterErr:  ui.NewSignal(""),
@@ -262,6 +271,11 @@ func newApp() *guiApp {
 // device exists (the single Select has no placeholder API, so the choice
 // signal itself holds this sentinel; it matches no device label).
 const noDevicePlaceholder = "Select device here"
+
+// windows11DownloadURL is Microsoft's official Windows 11 download
+// page, linked subtly from the image section for users who still need
+// the ISO itself.
+const windows11DownloadURL = "https://www.microsoft.com/en-us/software-download/windows11"
 
 // deviceLabel is the Select option text. It shows model and size (and
 // serial when available) exactly once; the path itself is shown once, in
@@ -371,6 +385,117 @@ func readinessText(imagePath, devicePath string, modeIdx int, loaded bool) strin
 		mode = "Windows"
 	}
 	return fmt.Sprintf("Ready: %s → %s (%s mode)", filepath.Base(imagePath), devicePath, mode)
+}
+
+// bulkPending carries a bulk write paused for administrator auth: the
+// devices already finished (results/errs aligned with targets) and the
+// privileged ones still to run elevated, in order.
+type bulkPending struct {
+	targets     []string
+	results     []string
+	errs        []error
+	elevatedIdx []int
+	reqs        []writeRequest // parallel to elevatedIdx
+}
+
+// checkSignal returns the checked-state signal for a device row in
+// bulk mode, creating it from current target membership on first use.
+func (a *guiApp) checkSignal(path string) *ui.Signal[bool] {
+	if s, ok := a.bulkChecks[path]; ok {
+		return s
+	}
+	s := ui.NewSignal(slices.Contains(a.bulkTargets.Peek(), path))
+	if a.bulkChecks == nil {
+		a.bulkChecks = make(map[string]*ui.Signal[bool])
+	}
+	a.bulkChecks[path] = s
+	return s
+}
+
+// errBulkNotAttempted marks a bulk device the batch never started
+// (cancelled before its turn), distinct from one cancelled mid-write.
+var errBulkNotAttempted = errors.New("not attempted (batch cancelled before this device)")
+
+func (a *guiApp) addBulkTarget(path string) bool {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return false
+	}
+	cur := a.bulkTargets.Peek()
+	added := false
+	if !slices.Contains(cur, path) {
+		a.bulkTargets.Set(append(slices.Clone(cur), path))
+		added = true
+	}
+	if s, ok := a.bulkChecks[path]; ok {
+		s.Set(true)
+	}
+	return added
+}
+
+func (a *guiApp) removeBulkTarget(path string) {
+	cur := a.bulkTargets.Peek()
+	out := make([]string, 0, len(cur))
+	for _, p := range cur {
+		if p != path {
+			out = append(out, p)
+		}
+	}
+	a.bulkTargets.Set(out)
+	if s, ok := a.bulkChecks[path]; ok {
+		s.Set(false)
+	}
+}
+
+// bulkReadinessText is readinessText's bulk counterpart, used while
+// bulk mode is on.
+func bulkReadinessText(imagePath string, targets []string, modeIdx int, loaded bool) string {
+	if !loaded || strings.TrimSpace(imagePath) == "" {
+		return "Step 1: choose an image. Step 2: add devices. Step 3: click Write."
+	}
+	if len(targets) == 0 {
+		return "Step 2: tick at least one device to write to."
+	}
+	mode := "DD"
+	if modeIdx == 1 {
+		mode = "Windows"
+	}
+	return fmt.Sprintf("Ready: %s → %d devices (%s mode)", filepath.Base(imagePath), len(targets), mode)
+}
+
+// bulkSummary renders the per-device outcomes of a bulk write.
+func bulkSummary(targets, results []string, errs []error) (string, int) {
+	ok := 0
+	for _, err := range errs {
+		if err == nil {
+			ok++
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Bulk write complete: %d of %d devices succeeded.", ok, len(targets))
+	for i, t := range targets {
+		if errs[i] != nil {
+			switch {
+			case errors.Is(errs[i], errBulkNotAttempted):
+				fmt.Fprintf(&b, "\n✗ %s — not attempted", t)
+			case errors.Is(errs[i], notwoe.ErrCancelled):
+				fmt.Fprintf(&b, "\n✗ %s — cancelled mid-write (device may be partial)", t)
+			default:
+				fmt.Fprintf(&b, "\n✗ %s — %v", t, errs[i])
+			}
+		} else {
+			note := "done"
+			if strings.Contains(results[i], "SHA-256 read-back OK") || strings.Contains(results[i], "(verified)") {
+				note = "done — verified"
+			}
+			fmt.Fprintf(&b, "\n✓ %s — %s", t, note)
+		}
+	}
+	kind := 1
+	if ok == len(targets) {
+		kind = 2
+	}
+	return b.String(), kind
 }
 
 // cancelledStatus is shown when an operation is stopped mid-write: the
@@ -551,7 +676,85 @@ func (a *guiApp) dialogPickImage() (string, error) {
 // authenticateAuth runs the pending write elevated with the password
 // typed into the auth dialog. It runs on the main thread (button handler);
 // the elevated helper itself runs on a goroutine.
+// finishBulk posts the aggregate bulk outcome: success panel when
+// every device succeeded, error status otherwise.
+func (a *guiApp) finishBulk(ctx *ui.Context, bulk *bulkPending) {
+	text, kind := bulkSummary(bulk.targets, bulk.results, bulk.errs)
+	ctx.Post(func() {
+		a.writing.Set(false)
+		a.clearTaskbarProgress()
+		if kind == 2 {
+			a.progress.Set(1)
+		} else {
+			a.progress.Set(0)
+		}
+		a.phase.Set("")
+		a.setStatus(text, kind)
+	})
+}
+
+// runBulkElevated runs the privileged remainder of a bulk write after
+// one password prompt, then finishes the batch. A wrong password
+// reopens the dialog with the remaining devices still queued.
+func (a *guiApp) runBulkElevated(ctx *ui.Context, bulk *bulkPending, pw string) {
+	total := len(bulk.targets)
+	base := total - len(bulk.reqs) // devices already resolved pre-auth
+	for pos, req := range bulk.reqs {
+		idx := bulk.elevatedIdx[pos]
+		onProg := func(frac float64, phase string) {
+			overall := (float64(base+pos) + frac) / float64(total)
+			ctx.Post(func() {
+				a.progress.Set(overall)
+				a.phase.Set(fmt.Sprintf("Device %d of %d — %s", idx+1, total, phase))
+				if a.win != nil {
+					a.win.SetProgressBar(mygo.ProgressBar{Value: overall})
+				}
+			})
+		}
+		res, rerr := a.runElevated(req, pw, onProg)
+		if rerr != nil && (a.cancelOp.Load() || errors.Is(rerr, notwoe.ErrCancelled)) {
+			bulk.errs[idx] = notwoe.ErrCancelled
+			for _, rem := range bulk.elevatedIdx[pos+1:] {
+				bulk.errs[rem] = errBulkNotAttempted
+			}
+			a.finishBulk(ctx, bulk)
+			return
+		}
+		if rerr != nil && errors.Is(rerr, errAuthFailed) {
+			bulk.reqs = bulk.reqs[pos:]
+			bulk.elevatedIdx = bulk.elevatedIdx[pos:]
+			ctx.Post(func() {
+				a.pendingBulk = bulk
+				a.authPassword.Set("")
+				a.authError.Set("Incorrect password — please try again.")
+				a.progress.Set(float64(total-len(bulk.reqs)) / float64(total))
+				a.phase.Set("Waiting for administrator password…")
+				a.setStatus("Incorrect password — please try again.", 1)
+				if a.win != nil {
+					a.win.SetProgressBar(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
+				}
+				a.authOpen.Set(true)
+			})
+			return
+		}
+		bulk.results[idx] = res
+		bulk.errs[idx] = rerr
+	}
+	a.finishBulk(ctx, bulk)
+}
+
 func (a *guiApp) authenticateAuth() {
+	if a.pendingBulk != nil {
+		bulk := a.pendingBulk
+		a.pendingBulk = nil
+		a.authError.Set("")
+		pw := a.authPassword.Peek()
+		a.authPassword.Set("")
+		a.authOpen.Set(false)
+		ctx := ui.Current()
+		go a.runBulkElevated(ctx, bulk, pw)
+		return
+	}
 	req := a.pendingAuthReq
 	if req == nil {
 		a.authOpen.Set(false)
@@ -625,9 +828,46 @@ func (a *guiApp) requestCancel() {
 	a.setStatus("Cancelling… the device may be partially written.", 1)
 }
 
+// authDialogTargetText names what the password will be used to write:
+// the single device, or every queued device of a bulk batch (the
+// single-mode devicePath is hidden and stale while bulk mode is on).
+func (a *guiApp) authDialogTargetText() string {
+	if a.pendingBulk != nil {
+		names := make([]string, 0, len(a.pendingBulk.elevatedIdx))
+		for _, idx := range a.pendingBulk.elevatedIdx {
+			names = append(names, deviceDisplayName(a.pendingBulk.targets[idx]))
+		}
+		return fmt.Sprintf("You don't have permission to write to %s. Enter your administrator password — only the writing steps run elevated; notwoe stays open.", strings.Join(names, ", "))
+	}
+	return fmt.Sprintf("You don't have permission to write to %s. Enter your administrator password — only the writing step runs elevated; notwoe stays open.", a.devicePath.Get())
+}
+
 // cancelAuth aborts the pending elevated write (dialog Cancel button, or
 // Escape/outside-click closing the dialog, detected by the auth Watch).
 func (a *guiApp) cancelAuth() {
+	if a.pendingBulk != nil {
+		// A cancelled bulk batch keeps the devices already finished
+		// and reports the queued ones as cancelled.
+		bulk := a.pendingBulk
+		a.pendingBulk = nil
+		for _, idx := range bulk.elevatedIdx {
+			// Results are empty for every queued device; errs may hold
+			// the in-process permission placeholder, which the cancel
+			// outcome replaces.
+			if bulk.results[idx] == "" {
+				bulk.errs[idx] = errors.New("cancelled while waiting for administrator password")
+			}
+		}
+		text, kind := bulkSummary(bulk.targets, bulk.results, bulk.errs)
+		a.authPassword.Set("")
+		a.authOpen.Set(false)
+		a.writing.Set(false)
+		a.progress.Set(0)
+		a.phase.Set("")
+		a.setStatus(text, kind)
+		a.clearTaskbarProgress()
+		return
+	}
 	a.pendingAuthReq = nil
 	a.authPassword.Set("")
 	a.authOpen.Set(false)
@@ -643,6 +883,8 @@ func (a *guiApp) cancelAuth() {
 // "Write", for a bootloader repair that leaves data untouched).
 func confirmText(kind string) (headline, verb string) {
 	switch kind {
+	case "bulk":
+		return "Wipe these devices clean and write the image to each?", "Write all"
 	case "repair":
 		return "Rewrite only the EFI System Partition?", "Repair"
 	case "check":
@@ -700,6 +942,22 @@ func (a *guiApp) view() {
 			labels = append(labels, deviceLabel(d))
 		}
 		return labels
+	}, slices.Equal)
+	// Bulk-mode checklist rows: listed removable devices plus any
+	// manually added disk-image targets not currently listed.
+	bulkDevicePaths := ui.NewMemoFunc(func() []string {
+		var out []string
+		present := make(map[string]bool)
+		for _, d := range devicesAsync.Get() {
+			out = append(out, d.Path)
+			present[d.Path] = true
+		}
+		for _, p := range a.bulkTargets.Get() {
+			if !present[p] {
+				out = append(out, p)
+			}
+		}
+		return out
 	}, slices.Equal)
 
 	// Image summary, fetched whenever the path signal changes.
@@ -783,8 +1041,16 @@ func (a *guiApp) view() {
 	// through the destructive confirm), F5 refresh devices.
 	ui.Shortcut(ui.Cmd, ui.KeyO, browseImage)
 	ui.Shortcut(ui.Cmd, ui.KeyEnter, func() {
-		if !a.writing.Peek() && strings.TrimSpace(a.imagePath.Peek()) != "" && strings.TrimSpace(a.devicePath.Peek()) != "" {
-			a.startWrite()
+		ready := strings.TrimSpace(a.devicePath.Peek()) != ""
+		if a.bulkMode.Peek() {
+			ready = len(a.bulkTargets.Peek()) > 0
+		}
+		if !a.writing.Peek() && strings.TrimSpace(a.imagePath.Peek()) != "" && ready {
+			if a.bulkMode.Peek() {
+				a.startBulkWrite()
+			} else {
+				a.startWrite()
+			}
 		}
 	})
 	ui.Shortcut(0, ui.KeyF5, func() { ui.Refresh(devicesAsync) })
@@ -828,6 +1094,9 @@ func (a *guiApp) view() {
 					})
 					imgHint := ui.Text("ISO, IMG or BIN file to write to the device.").Style(mutedStyle)
 					imgInput.DescribedBy(imgHint)
+					ui.Show(func() bool { return strings.TrimSpace(a.imagePath.Get()) == "" }, func() {
+						ui.Link("Need Windows 11? Download it from Microsoft ↗", windows11DownloadURL).Style(mutedStyle).Tooltip("Open Microsoft's Windows 11 download page in your browser")
+					})
 				})
 				ui.Errored(func(err error, reset func()) {
 					ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
@@ -954,7 +1223,7 @@ func (a *guiApp) view() {
 								if choice == "" {
 									a.deviceChoice.Set(noDevicePlaceholder)
 								}
-							case choice == "" && !a.deviceManual && strings.TrimSpace(a.devicePath.Peek()) == "":
+							case choice == "" && !a.deviceManual && !a.bulkMode.Peek() && strings.TrimSpace(a.devicePath.Peek()) == "":
 								// Auto-select the first device (first launch,
 								// or after the previous selection vanished)
 								// until the user picks one themselves, and
@@ -967,23 +1236,83 @@ func (a *guiApp) view() {
 							}
 						}, slices.Equal[[]notwoe.DeviceInfo])
 						ui.Column().Style(s.Gap(8)).Children(func() {
-							ui.Text("Device").Style(fieldLabelStyle)
-							devSel := ui.Select(a.deviceChoice, deviceLabels).Label("Device").Style(s.Width(s.Fill)).OnChange(func() { a.deviceManual = true }).Description("Removable devices only. The first removable device is selected automatically until you choose one yourself.")
-							devHint := ui.Text("Removable devices only; the first is selected automatically. Plug in a USB drive if none is listed.").Style(mutedStyle)
-							ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
-								pathLabel := ui.Text("Device path").Style(fieldLabelStyle)
-								var devPathInput ui.Element
-								ui.Row().Style(formRow).Children(func() {
-									devPathInput = ui.TextInput(a.devicePath).Placeholder("/dev/sdb or disk.img").Label("Device path").LabelledBy(pathLabel).Style(s.Grow(1)).Description("Target device path, for example /dev/sdb, or a disk-image file path such as disk.img. Choosing a device above fills this in.")
-									ui.Button("").Label("Refresh").Tooltip("Refresh device list (F5)").KeyShortcuts(0, ui.KeyF5).OnClick(func() { ui.Refresh(devicesAsync) }).Children(func() {
-										ui.Icon(iconRefresh).Style(s.Width(16), s.Height(16))
-										ui.Text("Refresh")
+							bulkBox := ui.Checkbox(a.bulkMode, "Bulk mode — write this image to several devices").Description("Write the same image to every ticked device in one session, confirming once for the whole batch.").Disabled(func() bool { return a.writing.Get() })
+							bulkHint := ui.Text("Tick each device to write to. Untick to remove it.").Style(mutedStyle)
+							bulkBox.DescribedBy(bulkHint)
+							ui.Show(func() bool { return !a.bulkMode.Get() }, func() {
+								ui.Text("Device").Style(fieldLabelStyle)
+								devSel := ui.Select(a.deviceChoice, deviceLabels).Label("Device").Style(s.Width(s.Fill)).OnChange(func() { a.deviceManual = true }).Description("Removable devices only. The first removable device is selected automatically until you choose one yourself.")
+								devHint := ui.Text("Removable devices only; the first is selected automatically. Plug in a USB drive if none is listed.").Style(mutedStyle)
+								ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+									pathLabel := ui.Text("Device path").Style(fieldLabelStyle)
+									var devPathInput ui.Element
+									ui.Row().Style(formRow).Children(func() {
+										devPathInput = ui.TextInput(a.devicePath).Placeholder("/dev/sdb or disk.img").Label("Device path").LabelledBy(pathLabel).Style(s.Grow(1)).Description("Target device path, for example /dev/sdb, or a disk-image file path such as disk.img. Choosing a device above fills this in.")
+										ui.Button("").Label("Refresh").Tooltip("Refresh device list (F5)").KeyShortcuts(0, ui.KeyF5).OnClick(func() { ui.Refresh(devicesAsync) }).Children(func() {
+											ui.Icon(iconRefresh).Style(s.Width(16), s.Height(16))
+											ui.Text("Refresh")
+										})
+									})
+									pathHint := ui.Text("For example /dev/sdb, or a disk-image file such as disk.img. Choosing a device above fills this in.").Style(mutedStyle)
+									devPathInput.DescribedBy(pathHint)
+								})
+								devSel.DescribedBy(devHint)
+							})
+							ui.Show(func() bool { return a.bulkMode.Get() }, func() {
+								ui.Column().Style(s.Gap(6)).Children(func() {
+									ui.Text(func() string {
+										n := len(a.bulkTargets.Get())
+										if n == 0 {
+											return "No devices selected — tick the devices to write to."
+										}
+										return fmt.Sprintf("Devices to write (%d):", n)
+									}).Style(mutedStyle)
+									ui.For(bulkDevicePaths, func(p string) string { return p }, func(path string) {
+										sig := a.checkSignal(path)
+										ui.Watch(sig.Get, func(on bool, _ bool) {
+											if on {
+												a.addBulkTarget(path)
+											} else {
+												a.removeBulkTarget(path)
+											}
+										})
+										label := deviceDisplayName(path)
+										present := false
+										for _, d := range devicesAsync.Peek() {
+											if d.Path == path {
+												present = true
+												break
+											}
+										}
+										if !present {
+											if _, err := os.Stat(path); err != nil {
+												label += " — not detected (unplugged?)"
+											}
+										}
+										ui.Checkbox(sig, label).Disabled(func() bool { return a.writing.Get() })
+									})
+									ui.Show(func() bool { return len(bulkDevicePaths.Get()) == 0 }, func() {
+										ui.Text("No removable devices detected — plug in a USB drive, or add a disk-image file path below.").Style(mutedStyle)
+									})
+									ui.Row().Style(formRow).Children(func() {
+										ui.TextInput(a.bulkManual).Placeholder("disk.img (disk-image file)").Label("Disk-image file path").Description("Path to a disk-image file to add to the bulk list, e.g. disk.img.").Style(s.Grow(1)).Disabled(func() bool { return a.writing.Get() })
+										ui.Button("Add device").Tooltip("Add this disk-image file to the bulk list").Disabled(func() bool {
+											p := strings.TrimSpace(a.bulkManual.Get())
+											return a.writing.Get() || p == "" || slices.Contains(a.bulkTargets.Get(), p)
+										}).OnClick(func() {
+											p := strings.TrimSpace(a.bulkManual.Peek())
+											if a.addBulkTarget(p) {
+												a.bulkManual.Set("")
+												a.setStatus(fmt.Sprintf("Added %s to the bulk list.", p), 0)
+											}
+										})
+										ui.Button("").Label("Refresh").Tooltip("Refresh device list (F5)").KeyShortcuts(0, ui.KeyF5).OnClick(func() { ui.Refresh(devicesAsync) }).Children(func() {
+											ui.Icon(iconRefresh).Style(s.Width(16), s.Height(16))
+											ui.Text("Refresh")
+										})
 									})
 								})
-								pathHint := ui.Text("For example /dev/sdb, or a disk-image file such as disk.img. Choosing a device above fills this in.").Style(mutedStyle)
-								devPathInput.DescribedBy(pathHint)
 							})
-							devSel.DescribedBy(devHint)
 						})
 					})
 				})
@@ -1014,7 +1343,7 @@ func (a *guiApp) view() {
 					// summary above reads. Total comes from the device
 					// size field, the selected physical device, or the
 					// image size as a floor estimate.
-					ui.Show(func() bool { return a.modeIdx.Get() == 1 && a.imageLoaded.Get() }, func() {
+					ui.Show(func() bool { return a.modeIdx.Get() == 1 && a.imageLoaded.Get() && !a.bulkMode.Get() }, func() {
 						barData := func() (esp, data, total int64) {
 							esp = parseSizeOr(a.espSize.Get(), 256<<20)
 							total = parseSizeOr(a.deviceSize.Get(), 0)
@@ -1248,7 +1577,9 @@ func (a *guiApp) view() {
 				ui.Text(a.phase).Style(mutedStyle).Role(ui.RoleStatus)
 			})
 		})
-		ui.Text(a.status).Role(ui.RoleStatus).Hidden(func() bool { return a.statusKind.Get() == 2 }).Style(s.Dynamic(func() s.Attr {
+		ui.Text(a.status).Role(ui.RoleStatus).Hidden(func() bool {
+			return a.statusKind.Get() == 2 || strings.HasPrefix(a.status.Get(), "Bulk write complete:")
+		}).Style(s.Dynamic(func() s.Attr {
 			switch a.statusKind.Get() {
 			case 1:
 				return s.TextColor(s.Palette.Danger)
@@ -1260,11 +1591,18 @@ func (a *guiApp) view() {
 		}))
 		// Success panel: the plain reassurance first, the technical
 		// result (partitions, hashes) below it, copyable.
-		ui.Show(func() bool { return a.statusKind.Get() == 2 }, func() {
+		ui.Show(func() bool {
+			return a.statusKind.Get() == 2 || strings.HasPrefix(a.status.Get(), "Bulk write complete:")
+		}, func() {
 			ui.Column().Style(s.Of(s.Gap(6), s.Padding(12), s.Background(s.Palette.Surface), s.Radius(10))).Children(func() {
 				ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
 					ui.Icon(iconShieldOK).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.Success))
-					ui.Text(func() string { return successLead(a.status.Get()) }).Style(s.FontWeight(s.Bold), s.TextColor(s.Palette.Success)).Role(ui.RoleStatus)
+					ui.Text(func() string { return successLead(a.status.Get()) }).Style(s.Dynamic(func() s.Attr {
+						if a.statusKind.Get() == 2 {
+							return s.TextColor(s.Palette.Success)
+						}
+						return s.TextColor(s.Palette.Warning)
+					}), s.FontWeight(s.Bold)).Role(ui.RoleStatus)
 				})
 				ui.Text(a.status).Style(mutedStyle)
 				ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
@@ -1280,9 +1618,16 @@ func (a *guiApp) view() {
 		})
 
 		ui.Text(func() string {
+			if a.bulkMode.Get() {
+				return bulkReadinessText(a.imagePath.Get(), a.bulkTargets.Get(), a.modeIdx.Get(), a.imageLoaded.Get())
+			}
 			return readinessText(a.imagePath.Get(), a.devicePath.Get(), a.modeIdx.Get(), a.imageLoaded.Get())
 		}).Style(s.Dynamic(func() s.Attr {
-			if a.imageLoaded.Get() && strings.TrimSpace(a.devicePath.Get()) != "" {
+			ready := a.imageLoaded.Get() && strings.TrimSpace(a.devicePath.Get()) != ""
+			if a.bulkMode.Get() {
+				ready = a.imageLoaded.Get() && len(a.bulkTargets.Get()) > 0
+			}
+			if ready {
 				return s.Of(s.FontWeight(s.Bold), s.TextColor(s.Palette.Success))
 			}
 			return s.TextColor(s.Palette.TextMuted)
@@ -1292,7 +1637,7 @@ func (a *guiApp) view() {
 		ui.Row().Style(s.Gap(8), s.Wrap(true)).Children(func() {
 			ui.Text("Device tools:").Style(mutedStyle)
 			ui.Button("").Label("Repair bootloader").Tooltip("Rewrite the EFI System Partition from the selected image").Disabled(func() bool {
-				return a.writing.Get() ||
+				return a.writing.Get() || a.bulkMode.Get() ||
 					strings.TrimSpace(a.imagePath.Get()) == "" ||
 					strings.TrimSpace(a.devicePath.Get()) == "" ||
 					(!a.isWindows.Get() && !a.force.Get())
@@ -1301,7 +1646,7 @@ func (a *guiApp) view() {
 				ui.Text("Repair bootloader")
 			})
 			ui.Button("").Label("Check flash only").Tooltip("Destructive bad-block / flash-integrity check of the whole device — no image is written. (The checkbox above runs the same check before writing.)").Disabled(func() bool {
-				return a.writing.Get() ||
+				return a.writing.Get() || a.bulkMode.Get() ||
 					strings.TrimSpace(a.devicePath.Get()) == ""
 			}).OnClick(a.startCheck).Children(func() {
 				ui.Icon(iconWarning).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.Warning))
@@ -1309,14 +1654,27 @@ func (a *guiApp) view() {
 			})
 			ui.Spacer()
 			ui.PrimaryButton("").Label("Write…").Tooltip("Write the selected image to the device (Ctrl+Enter)").KeyShortcuts(ui.Cmd, ui.KeyEnter).Disabled(func() bool {
-				return a.writing.Get() ||
-					strings.TrimSpace(a.imagePath.Get()) == "" ||
-					strings.TrimSpace(a.devicePath.Get()) == ""
-			}).OnClick(a.startWrite).Children(func() {
+				if a.writing.Get() || strings.TrimSpace(a.imagePath.Get()) == "" {
+					return true
+				}
+				if a.bulkMode.Get() {
+					return len(a.bulkTargets.Get()) == 0
+				}
+				return strings.TrimSpace(a.devicePath.Get()) == ""
+			}).OnClick(func() {
+				if a.bulkMode.Peek() {
+					a.startBulkWrite()
+				} else {
+					a.startWrite()
+				}
+			}).Children(func() {
 				ui.Icon(iconWrite).Style(s.Width(16), s.Height(16))
 				ui.Text(func() string {
 					if a.writing.Get() {
 						return "Writing…"
+					}
+					if a.bulkMode.Get() && len(a.bulkTargets.Get()) > 0 {
+						return fmt.Sprintf("Write to %d devices…", len(a.bulkTargets.Get()))
 					}
 					return "Write…"
 				}).Style(s.NoWrap(true))
@@ -1328,6 +1686,9 @@ func (a *guiApp) view() {
 				strings.TrimSpace(a.devicePath.Get()) != ""
 		}, func() {
 			ui.Text("Repair bootloader needs a Windows image — this image was not detected as one. Enable Force to try with an image that contains EFI boot files.").Style(mutedStyle)
+		})
+		ui.Show(func() bool { return a.bulkMode.Get() }, func() {
+			ui.Text("Single-device tools (Repair bootloader / Check flash only) are unavailable in Bulk mode — turn Bulk mode off to use them.").Style(mutedStyle)
 		})
 
 		// --- Update check (anchored footer status bar) ---
@@ -1373,7 +1734,7 @@ func (a *guiApp) view() {
 		// via authenticateAuth/cancelAuth; Escape/outside-click is
 		// treated as Cancel by the watch below).
 		ui.Watch(a.authOpen.Get, func(open, prev bool) {
-			if prev && !open && a.pendingAuthReq != nil {
+			if prev && !open && (a.pendingAuthReq != nil || a.pendingBulk != nil) {
 				a.cancelAuth()
 			}
 		})
@@ -1393,9 +1754,7 @@ func (a *guiApp) view() {
 				ui.Icon(iconWarning).Style(s.Width(20), s.Height(20), s.TextColor(s.Palette.Warning))
 				ui.Text("Administrator password needed").Style(s.FontWeight(s.Bold))
 			})
-			ui.Text(func() string {
-				return fmt.Sprintf("You don't have permission to write to %s. Enter your administrator password — only the writing step runs elevated; notwoe stays open.", a.devicePath.Get())
-			})
+			ui.Text(func() string { return a.authDialogTargetText() })
 			ui.Show(func() bool { return a.authError.Get() != "" }, func() {
 				ui.Text(a.authError).Style(s.FontWeight(s.Bold), s.TextColor(s.Palette.Danger))
 			})
@@ -1421,6 +1780,8 @@ func (a *guiApp) view() {
 			ui.Text("Windows mode partitions the drive (an EFI System Partition plus a data partition) so Windows Setup boots from it — use it for Windows installation media. DD mode copies the image byte-for-byte with no partition table — use it for Linux and other hybrid ISOs. The mode is normally picked automatically from the image contents; the warning above the mode control tells you when the selected mode may not boot.")
 			ui.Text("Write vs. repair").Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
 			ui.Text("Write replaces everything on the device. Repair bootloader rewrites only the EFI System Partition from a Windows image and leaves the data partition untouched — use it when a Windows USB no longer boots but its files are fine.")
+			ui.Text("Bulk mode").Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
+			ui.Text("Tick several devices and they are all written in one session: preflighted together, confirmed once, then written one after another. Devices that need administrator rights are covered by a single password prompt. The final summary lists each device as done, failed, cancelled mid-write, or not attempted — a partial batch can be re-run by ticking only the devices that still need the image. Single-device tools (repair, standalone flash check) are unavailable while Bulk mode is on.")
 			ui.Text("Flash check").Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
 			ui.Text("The flash check overwrites the whole device with test patterns and reads them back, to detect bad blocks and fake-capacity drives. It destroys all data on the device; run it on its own button for a standalone check, or tick it inside Advanced options to check before writing.")
 			ui.Row().Style(s.Gap(8), s.Justify(s.End)).Children(func() {
@@ -1530,6 +1891,161 @@ func (a *guiApp) writeFailed(ctx *ui.Context, req writeRequest, err error) {
 		a.setStatus(err.Error(), 1)
 		a.clearTaskbarProgress()
 	})
+}
+
+// startBulkWrite writes the selected image to every device in
+// bulkTargets, one after another in a single session: all devices are
+// preflighted and confirmed together, then written sequentially.
+// Devices needing administrator rights are collected and run elevated
+// after one password prompt (see runBulkElevated). Per-device outcomes
+// are reported together at the end; one failure does not stop the rest.
+func (a *guiApp) startBulkWrite() {
+	ctx := ui.Current()
+	baseReq, err := a.requestFromSignals()
+	if err != nil {
+		a.setStatus("", 0)
+		a.focusFirstInvalidField(ctx)
+		return
+	}
+	targets := slices.Clone(a.bulkTargets.Peek())
+	if len(targets) == 0 {
+		a.setStatus("Add at least one device in Bulk mode.", 1)
+		return
+	}
+	a.cancelOp.Store(false)
+	a.writing.Set(true)
+	a.progress.Set(0)
+	a.phase.Set("Preparing…")
+	a.setStatus("Preparing…", 0)
+	if a.win != nil {
+		a.win.SetProgressBar(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
+	}
+	go func() {
+		n := len(targets)
+		reqs := make([]writeRequest, n)
+		preps := make([]*preparedWrite, n)
+		summaries := make([]string, n)
+		results := make([]string, n)
+		errs := make([]error, n)
+		var elevatedIdx []int
+		var failures []string
+		for i, t := range targets {
+			req := baseReq
+			req.devicePath = t
+			reqs[i] = req
+			prep, perr := prepareWrite(req)
+			if perr != nil {
+				if isPermissionError(perr) {
+					// Cannot even probe this device unprivileged:
+					// queue it for the elevated phase like an
+					// execute-time permission failure.
+					errs[i] = perr
+					elevatedIdx = append(elevatedIdx, i)
+					summaries[i] = fmt.Sprintf("Device: %s (needs administrator rights — will be written elevated)", deviceDisplayName(t))
+					continue
+				}
+				failures = append(failures, fmt.Sprintf("%s: %v", deviceDisplayName(t), perr))
+				continue
+			}
+			preps[i] = prep
+			summaries[i] = prep.summary
+		}
+		if len(failures) > 0 {
+			for _, p := range preps {
+				if p != nil {
+					p.close()
+				}
+			}
+			ctx.Post(func() {
+				a.writing.Set(false)
+				a.progress.Set(0)
+				a.phase.Set("")
+				a.setStatus(fmt.Sprintf("Bulk write stopped before writing anything. %d of %d devices failed preflight:\n%s\nUntick those devices and try again — the rest passed.", len(failures), n, strings.Join(failures, "\n")), 1)
+				a.clearTaskbarProgress()
+			})
+			return
+		}
+		joined := fmt.Sprintf("BULK WRITE — this image will be written to %d devices.\n\n%s", n, strings.Join(summaries, "\n---\n"))
+		if !a.confirm("bulk", joined) {
+			for _, p := range preps {
+				if p != nil {
+					p.close()
+				}
+			}
+			ctx.Post(func() {
+				a.writing.Set(false)
+				a.progress.Set(0)
+				a.phase.Set("")
+				a.setStatus("Cancelled.", 0)
+				a.clearTaskbarProgress()
+			})
+			return
+		}
+		makeProg := func(i int) *notwoe.ProgressReporter {
+			return notwoe.NewProgress(nil, false, 0).OnProgress(func(frac float64, phase string, _done, _total int64) {
+				overall := (float64(i) + frac) / float64(n)
+				ctx.Post(func() {
+					a.progress.Set(overall)
+					a.phase.Set(fmt.Sprintf("Device %d of %d — %s", i+1, n, phase))
+					if a.win != nil {
+						a.win.SetProgressBar(mygo.ProgressBar{Value: overall})
+					}
+				})
+			}).CancelWhen(func() bool { return a.cancelOp.Load() })
+		}
+		executed := make([]bool, n)
+		for i, prep := range preps {
+			if prep == nil {
+				continue // queued for elevation during preflight
+			}
+			if a.cancelOp.Load() {
+				errs[i] = errBulkNotAttempted
+				continue
+			}
+			prog := makeProg(i)
+			res, werr := prep.execute(prog)
+			prog.Finish()
+			executed[i] = true
+			switch {
+			case werr == nil:
+				results[i] = res
+			case a.cancelOp.Load() || errors.Is(werr, notwoe.ErrCancelled):
+				errs[i] = notwoe.ErrCancelled
+			case isPermissionError(werr):
+				errs[i] = werr // placeholder, replaced by the elevated run
+				elevatedIdx = append(elevatedIdx, i)
+			default:
+				errs[i] = werr
+			}
+		}
+		for i, p := range preps {
+			if p != nil && !executed[i] {
+				p.close()
+			}
+		}
+		bulk := &bulkPending{targets: targets, results: results, errs: errs, elevatedIdx: elevatedIdx}
+		if len(elevatedIdx) > 0 && !a.cancelOp.Load() {
+			for _, idx := range elevatedIdx {
+				bulk.reqs = append(bulk.reqs, reqs[idx])
+			}
+			ctx.Post(func() {
+				a.pendingBulk = bulk
+				a.authPassword.Set("")
+				a.authError.Set("")
+				a.authOpen.Set(true)
+				a.phase.Set("Waiting for administrator password…")
+			})
+			return
+		}
+		if a.cancelOp.Load() {
+			for _, idx := range elevatedIdx {
+				if errs[idx] != nil && !errors.Is(errs[idx], notwoe.ErrCancelled) {
+					errs[idx] = errBulkNotAttempted
+				}
+			}
+		}
+		a.finishBulk(ctx, bulk)
+	}()
 }
 
 func (a *guiApp) startWrite() {

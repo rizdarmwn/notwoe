@@ -1752,6 +1752,7 @@ func TestConfirmText(t *testing.T) {
 		{"write", "Wipe this device clean and write the image?", "Write"},
 		{"repair", "Rewrite only the EFI System Partition?", "Repair"},
 		{"check", "Overwrite the whole device with test patterns?", "Check flash"},
+		{"bulk", "Wipe these devices clean and write the image to each?", "Write all"},
 		{"anything-else", "Wipe this device clean and write the image?", "Write"},
 	}
 	for _, c := range cases {
@@ -1998,6 +1999,370 @@ func TestViewAdvancedSpoilerClosedByDefault(t *testing.T) {
 	}
 	if _, ok := tt.AccessByRole(ui.RoleCheckBox, "Force system disk"); !ok {
 		t.Errorf("Force system disk missing after opening the spoiler")
+	}
+	checkClean(t, tt)
+}
+
+func TestBulkTargetsAndSummary(t *testing.T) {
+	a := newApp()
+	a.addBulkTarget("/dev/sdb")
+	a.addBulkTarget("/dev/sdb") // duplicate ignored
+	a.addBulkTarget("  /dev/sdc  ")
+	a.addBulkTarget("") // empty ignored
+	if got := a.bulkTargets.Peek(); len(got) != 2 || got[0] != "/dev/sdb" || got[1] != "/dev/sdc" {
+		t.Fatalf("targets=%v, want [/dev/sdb /dev/sdc]", got)
+	}
+	a.removeBulkTarget("/dev/sdb")
+	if got := a.bulkTargets.Peek(); len(got) != 1 || got[0] != "/dev/sdc" {
+		t.Fatalf("after remove targets=%v", got)
+	}
+	// A removed device must be addable again.
+	a.addBulkTarget("/dev/sdb")
+	if got := a.bulkTargets.Peek(); len(got) != 2 || got[1] != "/dev/sdb" {
+		t.Fatalf("after re-add targets=%v, want [/dev/sdc /dev/sdb]", got)
+	}
+	if got := bulkReadinessText("/x/ubuntu.iso", []string{"/dev/sdb"}, 0, true); !strings.Contains(got, "Ready: ubuntu.iso → 1 devices (DD mode)") {
+		t.Errorf("bulk readiness=%q", got)
+	}
+	if got := bulkReadinessText("/x/ubuntu.iso", nil, 1, true); !strings.Contains(got, "Step 2: tick at least one device") {
+		t.Errorf("bulk readiness empty=%q", got)
+	}
+	text, kind := bulkSummary([]string{"/dev/sdb", "/dev/sdc"}, []string{"Done (verified)", ""}, []error{nil, errTestBulk})
+	if kind != 1 || !strings.Contains(text, "Bulk write complete: 1 of 2 devices succeeded") || !strings.Contains(text, "✗ /dev/sdc") {
+		t.Errorf("bulkSummary=(%q,%d)", text, kind)
+	}
+}
+
+var errTestBulk = errorString("boom")
+
+type errorString string
+
+func (e errorString) Error() string { return string(e) }
+
+func TestViewBulkModeRemoveAndReadd(t *testing.T) {
+	img := testimage.Build([]testimage.File{
+		{Path: "HELLO.TXT", Data: []byte("hello\n")},
+	}, "READDVOL", true, false)
+	isoPath := filepath.Join(t.TempDir(), "linux.iso")
+	if err := os.WriteFile(isoPath, img, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	devicePath := makeSparseFile(t, 16<<20)
+	a := newTestApp(devicePath, 16<<20, nil)
+	tt := ui.NewTester(a.view, 760, 720)
+
+	if err := tt.Click("Image"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(isoPath)
+	waitFor(t, tt, "DD auto + device staged", func() bool {
+		return tt.HasText("Automatic: DD mode") && a.devicePath.Peek() == devicePath
+	})
+	if err := tt.Click("Bulk mode — write this image to several devices"); err != nil {
+		t.Fatalf("enable bulk mode: %v (texts=%q)", err, tt.Texts())
+	}
+	// Tick the device: that alone selects it (no Add step).
+	scrollClick(t, tt, devicePath)
+	waitFor(t, tt, "device ticked", func() bool { return len(a.bulkTargets.Peek()) == 1 })
+
+	scrollClick(t, tt, devicePath)
+	waitFor(t, tt, "device unticked", func() bool { return len(a.bulkTargets.Peek()) == 0 })
+
+	// Regression: re-ticking the just-unticked device must work.
+	scrollClick(t, tt, devicePath)
+	waitFor(t, tt, "device re-added", func() bool {
+		got := a.bulkTargets.Peek()
+		return len(got) == 1 && got[0] == devicePath
+	})
+	checkClean(t, tt)
+}
+
+func TestViewBulkModeWrite(t *testing.T) {
+	img := testimage.Build([]testimage.File{
+		{Path: "HELLO.TXT", Data: []byte("hello bulk\n")},
+	}, "BULKVOL", true, false)
+	isoPath := filepath.Join(t.TempDir(), "linux.iso")
+	if err := os.WriteFile(isoPath, img, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	devA := makeSparseFile(t, 16<<20)
+	devB := makeSparseFile(t, 16<<20)
+	// makeSparseFile uses the same name in fresh temp dirs per call.
+	a := newApp()
+	fakeA := notwoe.DeviceInfo{Path: devA, Size: 16 << 20, Removable: true, Model: "StickA"}
+	fakeB := notwoe.DeviceInfo{Path: devB, Size: 16 << 20, Removable: true, Model: "StickB"}
+	a.listDevices = func() ([]notwoe.DeviceInfo, error) { return []notwoe.DeviceInfo{fakeA, fakeB}, nil }
+	a.pickImage = func() (string, error) { return "", nil }
+	var confirmKind, confirmSummary string
+	a.confirm = func(kind, summary string) bool {
+		confirmKind, confirmSummary = kind, summary
+		return true
+	}
+	tt := ui.NewTester(a.view, 760, 720)
+
+	if err := tt.Click("Image"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(isoPath)
+	waitFor(t, tt, "DD auto + first device staged", func() bool {
+		return tt.HasText("Automatic: DD mode") && a.devicePath.Peek() == devA
+	})
+	if err := tt.Click("Bulk mode — write this image to several devices"); err != nil {
+		t.Fatalf("enable bulk mode: %v (texts=%q)", err, tt.Texts())
+	}
+	// Tick both devices directly in the checklist.
+	scrollClick(t, tt, devA)
+	scrollClick(t, tt, devB)
+	waitFor(t, tt, "bulk ready line", func() bool {
+		return tt.HasText("Ready: linux.iso → 2 devices (DD mode)") && len(a.bulkTargets.Peek()) == 2
+	})
+	if err := tt.Click("Write to 2 devices…"); err != nil {
+		t.Fatalf("click bulk write: %v (texts=%q)", err, tt.Texts())
+	}
+	waitFor(t, tt, "bulk completion", func() bool {
+		return !a.writing.Peek() && a.statusKind.Peek() == 2 && strings.Contains(a.status.Peek(), "Bulk write complete: 2 of 2")
+	})
+	if confirmKind != "bulk" || !strings.Contains(confirmSummary, devA) || !strings.Contains(confirmSummary, devB) {
+		t.Errorf("bulk confirm kind=%q summary missing a device:\n%s", confirmKind, confirmSummary)
+	}
+	for _, dev := range []string{devA, devB} {
+		got, err := os.ReadFile(dev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got[:len(img)], img) {
+			t.Errorf("%s: bulk contents mismatch", dev)
+		}
+	}
+	checkClean(t, tt)
+}
+
+func TestViewBulkModeElevated(t *testing.T) {
+	if !permDeniedInit(t) {
+		t.Skip("file permissions not enforced for this user/platform")
+	}
+	img := testimage.Build([]testimage.File{
+		{Path: "HELLO.TXT", Data: []byte("hello bulk elevated\n")},
+	}, "BULKELEV", true, false)
+	isoPath := filepath.Join(t.TempDir(), "linux.iso")
+	if err := os.WriteFile(isoPath, img, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	devA := makeSparseFile(t, 16<<20)
+	devB := makeSparseFile(t, 16<<20)
+	for _, d := range []string{devA, devB} {
+		if err := os.Chmod(d, 0o000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(devA, 0o644)
+		_ = os.Chmod(devB, 0o644)
+	})
+	if !permDenied(devA) || !permDenied(devB) {
+		t.Skip("file permissions not enforced for this user/platform")
+	}
+	a := newApp()
+	fakeA := notwoe.DeviceInfo{Path: devA, Size: 16 << 20, Removable: true, Model: "StickA"}
+	fakeB := notwoe.DeviceInfo{Path: devB, Size: 16 << 20, Removable: true, Model: "StickB"}
+	a.listDevices = func() ([]notwoe.DeviceInfo, error) { return []notwoe.DeviceInfo{fakeA, fakeB}, nil }
+	a.pickImage = func() (string, error) { return "", nil }
+	a.confirm = func(string, string) bool { return true }
+	var mu sync.Mutex
+	var elevatedPaths []string
+	a.runElevated = func(req writeRequest, password string, onProgress func(frac float64, phase string)) (string, error) {
+		mu.Lock()
+		elevatedPaths = append(elevatedPaths, req.devicePath)
+		mu.Unlock()
+		if password != "secret123" {
+			return "", fmt.Errorf("%w: sudo: 1 incorrect password attempt", errAuthFailed)
+		}
+		if onProgress != nil {
+			onProgress(1, "Writing image (DD)")
+		}
+		return "Done. Wrote stubbed bulk image (DD mode, verified)", nil
+	}
+	tt := ui.NewTester(a.view, 760, 720)
+	if err := tt.Click("Image"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(isoPath)
+	waitFor(t, tt, "DD auto + first device staged", func() bool {
+		return tt.HasText("Automatic: DD mode") && a.devicePath.Peek() == devA
+	})
+	if err := tt.Click("Bulk mode — write this image to several devices"); err != nil {
+		t.Fatalf("enable bulk mode: %v (texts=%q)", err, tt.Texts())
+	}
+	scrollClick(t, tt, devA)
+	scrollClick(t, tt, devB)
+	if err := tt.Click("Write to 2 devices…"); err != nil {
+		t.Fatalf("click bulk write: %v (texts=%q)", err, tt.Texts())
+	}
+	// Both in-process attempts fail on permissions; one password prompt
+	// then covers both elevated writes.
+	waitFor(t, tt, "password dialog open", func() bool { return a.authOpen.Peek() && a.pendingBulk != nil })
+	if err := tt.Click("Administrator password"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("secret123")
+	if err := tt.Click("Authenticate & write"); err != nil {
+		t.Fatalf("authenticate: %v (texts=%q)", err, tt.Texts())
+	}
+	waitFor(t, tt, "bulk elevated completion", func() bool {
+		return !a.writing.Peek() && a.statusKind.Peek() == 2 && strings.Contains(a.status.Peek(), "Bulk write complete: 2 of 2")
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if len(elevatedPaths) != 2 || elevatedPaths[0] != devA || elevatedPaths[1] != devB {
+		t.Errorf("elevated paths=%v, want [%s %s]", elevatedPaths, devA, devB)
+	}
+	checkClean(t, tt)
+}
+
+func TestViewWindows11DownloadLink(t *testing.T) {
+	a := newTestApp(makeSparseFile(t, 16<<20), 16<<20, nil)
+	tt := ui.NewTester(a.view, 760, 720)
+	if _, ok := tt.AccessByRole(ui.RoleLink, "Need Windows 11? Download it from Microsoft ↗"); !ok {
+		t.Errorf("Windows 11 download link missing; texts=%q", tt.Texts())
+	}
+	if !strings.Contains(windows11DownloadURL, "microsoft.com") || !strings.Contains(windows11DownloadURL, "windows11") {
+		t.Errorf("unexpected download URL %q", windows11DownloadURL)
+	}
+	// Once an image is chosen the link retires: it earns its place only
+	// for users who still need to fetch the ISO.
+	if err := tt.Click("Image"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("/tmp/some-image.iso")
+	tt.Frame()
+	if _, ok := tt.AccessByRole(ui.RoleLink, "Need Windows 11? Download it from Microsoft ↗"); ok {
+		t.Errorf("Windows 11 download link still visible after choosing an image")
+	}
+	checkClean(t, tt)
+}
+
+func TestViewBulkAuthEscapeCancelsBatch(t *testing.T) {
+	if !permDeniedInit(t) {
+		t.Skip("file permissions not enforced for this user/platform")
+	}
+	img := testimage.Build([]testimage.File{
+		{Path: "HELLO.TXT", Data: []byte("hello bulk escape\n")},
+	}, "BULKESC", true, false)
+	isoPath := filepath.Join(t.TempDir(), "linux.iso")
+	if err := os.WriteFile(isoPath, img, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	devA := makeSparseFile(t, 16<<20)
+	devB := makeSparseFile(t, 16<<20)
+	for _, d := range []string{devA, devB} {
+		if err := os.Chmod(d, 0o000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(devA, 0o644)
+		_ = os.Chmod(devB, 0o644)
+	})
+	if !permDenied(devA) || !permDenied(devB) {
+		t.Skip("file permissions not enforced for this user/platform")
+	}
+	a := newApp()
+	fakeA := notwoe.DeviceInfo{Path: devA, Size: 16 << 20, Removable: true, Model: "StickA"}
+	fakeB := notwoe.DeviceInfo{Path: devB, Size: 16 << 20, Removable: true, Model: "StickB"}
+	a.listDevices = func() ([]notwoe.DeviceInfo, error) { return []notwoe.DeviceInfo{fakeA, fakeB}, nil }
+	a.pickImage = func() (string, error) { return "", nil }
+	a.confirm = func(string, string) bool { return true }
+	a.runElevated = func(writeRequest, string, func(float64, string)) (string, error) {
+		return "", fmt.Errorf("elevated writer must not run after Escape")
+	}
+	tt := ui.NewTester(a.view, 760, 720)
+	if err := tt.Click("Image"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(isoPath)
+	waitFor(t, tt, "DD auto + first device staged", func() bool {
+		return tt.HasText("Automatic: DD mode") && a.devicePath.Peek() == devA
+	})
+	if err := tt.Click("Bulk mode — write this image to several devices"); err != nil {
+		t.Fatalf("enable bulk mode: %v (texts=%q)", err, tt.Texts())
+	}
+	scrollClick(t, tt, devA)
+	scrollClick(t, tt, devB)
+	if err := tt.Click("Write to 2 devices…"); err != nil {
+		t.Fatalf("click bulk write: %v (texts=%q)", err, tt.Texts())
+	}
+	waitFor(t, tt, "password dialog open", func() bool { return a.authOpen.Peek() && a.pendingBulk != nil })
+	// The dialog names the queued devices, not the hidden single path.
+	if !tt.HasText(devA) {
+		t.Errorf("auth dialog does not name queued device A; texts=%q", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEscape)
+	waitFor(t, tt, "batch cancelled via Escape, app responsive", func() bool {
+		return !a.writing.Peek() && !a.authOpen.Peek() &&
+			strings.Contains(a.status.Peek(), "Bulk write complete: 0 of 2") &&
+			strings.Contains(a.status.Peek(), "cancelled while waiting")
+	})
+	checkClean(t, tt)
+}
+
+func TestViewBulkPreflightAbortsAll(t *testing.T) {
+	img := testimage.Build([]testimage.File{
+		{Path: "HELLO.TXT", Data: []byte("hello bulk preflight\n")},
+	}, "BULKPRE", true, false)
+	isoPath := filepath.Join(t.TempDir(), "linux.iso")
+	if err := os.WriteFile(isoPath, img, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	devGood := makeSparseFile(t, 16<<20)
+	sentinel := bytes.Repeat([]byte{0xAB}, 4096)
+	if err := os.WriteFile(devGood, sentinel, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	devSmall := makeSparseFile(t, 8<<10) // undersized for the 48 KiB image, no Force
+	a := newTestApp(devGood, 16<<20, nil)
+	tt := ui.NewTester(a.view, 760, 720)
+
+	if err := tt.Click("Image"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(isoPath)
+	waitFor(t, tt, "DD auto + device staged", func() bool {
+		return tt.HasText("Automatic: DD mode") && a.devicePath.Peek() == devGood
+	})
+	if err := tt.Click("Bulk mode — write this image to several devices"); err != nil {
+		t.Fatalf("enable bulk mode: %v (texts=%q)", err, tt.Texts())
+	}
+	// Single-device tools are disabled in bulk mode, with a note.
+	if info, ok := tt.AccessByRole(ui.RoleButton, "Repair bootloader"); !ok || !info.Disabled {
+		t.Errorf("repair should be disabled in bulk mode (info=%+v ok=%v)", info, ok)
+	}
+	if !tt.HasText("unavailable in Bulk mode") {
+		t.Errorf("bulk tools note missing; texts=%q", tt.Texts())
+	}
+	scrollClick(t, tt, devGood)
+	// Add the undersized file via the manual disk-image row.
+	scrollClick(t, tt, "Disk-image file path")
+	tt.Type(devSmall)
+	scrollClick(t, tt, "Add device")
+	waitFor(t, tt, "two targets", func() bool { return len(a.bulkTargets.Peek()) == 2 })
+	// Keep the device-size field below the image size: with the usual
+	// auto-filled suggestion the small file would legitimately be
+	// resized up instead of refused.
+	a.deviceSize.Set("1KiB")
+	if err := tt.Click("Write to 2 devices…"); err != nil {
+		t.Fatalf("click bulk write: %v (texts=%q)", err, tt.Texts())
+	}
+	waitFor(t, tt, "preflight abort reported", func() bool {
+		s := a.status.Peek()
+		return !a.writing.Peek() && a.statusKind.Peek() == 1 &&
+			strings.Contains(s, "stopped before writing anything") && strings.Contains(s, devSmall)
+	})
+	got, err := os.ReadFile(devGood)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got[:len(sentinel)], sentinel) {
+		t.Errorf("good device was modified despite preflight abort")
 	}
 	checkClean(t, tt)
 }

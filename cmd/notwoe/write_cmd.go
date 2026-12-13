@@ -10,18 +10,23 @@ import (
 	"github.com/rizdarmwn/notwoe"
 )
 
-const writeUsage = `Usage: notwoe write --image <iso> --device <dev> [--mode auto|dd|windows] [flags]
+const writeUsage = `Usage: notwoe write --image <iso> --device <dev> [--device <dev> ...] [--mode auto|dd|windows] [flags]
+       Repeat --device to write the same image to several devices in one
+       session (bulk): every device is preflighted before anything is
+       written, then confirmed once and written in order.
 `
 
 type writeFlags struct {
-	image, device, mode, partitionStyle, dataFormat, label string
-	layout, bootMode                                       string
-	espSizeStr, deviceSizeStr                              string
-	espClusterStr, dataClusterStr, splitPartSizeStr        string
-	force, forceSystem, yes, skipVerify                    bool
-	allowNonWindows                                        bool
-	checkFlash                                             bool
-	integrityPasses                                        int
+	image, mode, partitionStyle, dataFormat, label  string
+	devices                                         deviceList
+	device                                          string
+	layout, bootMode                                string
+	espSizeStr, deviceSizeStr                       string
+	espClusterStr, dataClusterStr, splitPartSizeStr string
+	force, forceSystem, yes, skipVerify             bool
+	allowNonWindows                                 bool
+	checkFlash                                      bool
+	integrityPasses                                 int
 }
 
 func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -29,8 +34,8 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newFlagSet("write", stderr, writeUsage)
 	fs.StringVar(&fl.image, "image", "", "source ISO/image path")
 	fs.StringVar(&fl.image, "i", "", "source ISO/image path")
-	fs.StringVar(&fl.device, "device", "", "target block device or disk image file")
-	fs.StringVar(&fl.device, "d", "", "target block device or disk image file")
+	fs.Var(&fl.devices, "device", "target block device or disk image file (repeatable for bulk write)")
+	fs.Var(&fl.devices, "d", "target block device or disk image file (repeatable for bulk write)")
 	fs.StringVar(&fl.mode, "mode", "auto", "auto|dd|windows")
 	fs.StringVar(&fl.layout, "layout", "standard", "standard|single-fat32 (windows mode)")
 	fs.StringVar(&fl.bootMode, "boot-mode", "uefi", "uefi|legacy BIOS boot (windows mode; legacy requires --partition-style mbr)")
@@ -58,7 +63,7 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "notwoe: invalid --integrity-passes %d (want 1-8)\n", fl.integrityPasses)
 		return 2
 	}
-	if fl.image == "" || fl.device == "" {
+	if fl.image == "" || len(fl.devices) == 0 {
 		fmt.Fprintln(stderr, "notwoe: --image and --device are required")
 		fs.Usage()
 		return 2
@@ -112,6 +117,95 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		splitPartSize = v
 	}
 
+	sizes := parsedSizes{espSize: espSize, deviceSize: deviceSizeFlag, espClusterSize: espClusterSize, dataClusterSize: dataClusterSize, splitPartSize: splitPartSize}
+	// Dedupe devices, preserving order.
+	seen := make(map[string]bool, len(fl.devices))
+	devices := fl.devices[:0]
+	for _, d := range fl.devices {
+		if seen[d] {
+			fmt.Fprintf(stderr, "notwoe: duplicate device ignored: %s\n", d)
+			continue
+		}
+		seen[d] = true
+		devices = append(devices, d)
+	}
+	if len(devices) == 1 {
+		fl.device = devices[0]
+		return runWriteOne(fl, sizes, stdin, stdout, stderr, phaseFull, false)
+	}
+	fmt.Fprintf(stdout, "notwoe write (bulk)\n")
+	fmt.Fprintf(stdout, "  Image:   %s\n", fl.image)
+	fmt.Fprintf(stdout, "  Devices (%d):\n", len(devices))
+	for _, d := range devices {
+		fmt.Fprintf(stdout, "    %s\n", d)
+	}
+	// Preflight every device before anything is written or confirmed,
+	// mirroring the GUI batch contract. Each preflight prints that
+	// device's summary, which together form the confirmation detail.
+	failed := 0
+	for _, dev := range devices {
+		fl.device = dev
+		if runWriteOne(fl, sizes, stdin, stdout, stderr, phasePreflight, true) != 0 {
+			failed++
+		}
+	}
+	if failed > 0 {
+		fmt.Fprintf(stderr, "notwoe: bulk write stopped before writing anything: %d of %d devices failed preflight (see above)\n", failed, len(devices))
+		return 1
+	}
+	if !fl.yes {
+		fmt.Fprintln(stdout, "  WARNING: all data on every listed device will be overwritten.")
+		fmt.Fprint(stderr, "Type YES to continue: ")
+		line, _ := bufio.NewReader(stdin).ReadString('\n')
+		if strings.TrimSpace(line) != "YES" {
+			fmt.Fprintln(stderr, "aborted")
+			return 1
+		}
+	}
+	succeeded := 0
+	for _, dev := range devices {
+		fl.device = dev
+		if runWriteOne(fl, sizes, stdin, stdout, stderr, phaseWrite, true) == 0 {
+			succeeded++
+			fmt.Fprintf(stdout, "✓ %s — done\n", dev)
+		} else {
+			fmt.Fprintf(stdout, "✗ %s — failed (see above)\n", dev)
+		}
+	}
+	fmt.Fprintf(stdout, "Bulk write: %d of %d devices succeeded.\n", succeeded, len(devices))
+	if succeeded == len(devices) {
+		return 0
+	}
+	return 1
+}
+
+// deviceList collects repeated --device flags for bulk writes.
+type deviceList []string
+
+func (d *deviceList) String() string { return strings.Join(*d, ",") }
+func (d *deviceList) Set(v string) error {
+	*d = append(*d, v)
+	return nil
+}
+
+type parsedSizes struct {
+	espSize, deviceSize             int64
+	espClusterSize, dataClusterSize int64
+	splitPartSize                   int64
+}
+
+// runWriteOne performs one device write (preflight through write).
+// skipConfirm skips the prompt (bulk mode prompts once for all).
+type writePhase int
+
+const (
+	phaseFull writePhase = iota
+	phasePreflight
+	phaseWrite
+)
+
+func runWriteOne(fl writeFlags, sz parsedSizes, stdin io.Reader, stdout, stderr io.Writer, phase writePhase, skipConfirm bool) int {
+	mode := strings.ToLower(fl.mode)
 	// --- source preflight ---
 	srcInfo, err := os.Stat(fl.image)
 	if err != nil {
@@ -197,11 +291,11 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		BootMode:        fl.bootMode,
 		PartitionStyle:  fl.partitionStyle,
 		DataFormat:      fl.dataFormat,
-		ESPClusterSize:  espClusterSize,
-		DataClusterSize: dataClusterSize,
-		SplitPartSize:   splitPartSize,
+		ESPClusterSize:  sz.espClusterSize,
+		DataClusterSize: sz.dataClusterSize,
+		SplitPartSize:   sz.splitPartSize,
 		Label:           fl.label,
-		ESPSize:         espSize,
+		ESPSize:         sz.espSize,
 		Force:           fl.force || fl.allowNonWindows,
 		Verify:          verify,
 		CheckIntegrity:  fl.checkFlash,
@@ -216,26 +310,26 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		// Determine device size for layout.
 		switch {
 		case isBlock:
-			if deviceSizeFlag > 0 {
+			if sz.deviceSize > 0 {
 				fmt.Fprintln(stderr, "notwoe: --device-size does not apply to block devices")
 				return 2
 			}
 			winDeviceSize = prelimSize
 		case isRegular && targetExists && prelimSize > 0:
-			if deviceSizeFlag > 0 && deviceSizeFlag != prelimSize {
-				if deviceSizeFlag > prelimSize && fl.force {
-					winDeviceSize = deviceSizeFlag
-					resizeTo = deviceSizeFlag
+			if sz.deviceSize > 0 && sz.deviceSize != prelimSize {
+				if sz.deviceSize > prelimSize && fl.force {
+					winDeviceSize = sz.deviceSize
+					resizeTo = sz.deviceSize
 				} else {
-					fmt.Fprintf(stderr, "notwoe: --device-size %s differs from existing file size %s (pass --force to resize up)\n", notwoe.FormatBytes(deviceSizeFlag), notwoe.FormatBytes(prelimSize))
+					fmt.Fprintf(stderr, "notwoe: --device-size %s differs from existing file size %s (pass --force to resize up)\n", notwoe.FormatBytes(sz.deviceSize), notwoe.FormatBytes(prelimSize))
 					return 1
 				}
 			} else {
 				winDeviceSize = prelimSize
 			}
-		case isRegular && deviceSizeFlag > 0:
-			winDeviceSize = deviceSizeFlag
-			resizeTo = deviceSizeFlag
+		case isRegular && sz.deviceSize > 0:
+			winDeviceSize = sz.deviceSize
+			resizeTo = sz.deviceSize
 		default:
 			fmt.Fprintln(stderr, "notwoe: windows mode needs a sized target: pre-create the disk image file at the desired size, or pass --device-size")
 			return 1
@@ -261,7 +355,7 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		switch {
 		case isBlock:
-			if deviceSizeFlag > 0 {
+			if sz.deviceSize > 0 {
 				fmt.Fprintln(stderr, "notwoe: --device-size does not apply to block devices")
 				return 2
 			}
@@ -270,16 +364,16 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				return 1
 			}
 		case isRegular && targetExists && prelimSize >= ddSize && prelimSize > 0:
-			if deviceSizeFlag > 0 && deviceSizeFlag != prelimSize {
-				fmt.Fprintf(stderr, "notwoe: --device-size %s differs from existing file size %s\n", notwoe.FormatBytes(deviceSizeFlag), notwoe.FormatBytes(prelimSize))
+			if sz.deviceSize > 0 && sz.deviceSize != prelimSize {
+				fmt.Fprintf(stderr, "notwoe: --device-size %s differs from existing file size %s\n", notwoe.FormatBytes(sz.deviceSize), notwoe.FormatBytes(prelimSize))
 				return 1
 			}
-		case isRegular && deviceSizeFlag > 0:
-			if deviceSizeFlag < ddSize {
-				fmt.Fprintf(stderr, "notwoe: --device-size %s is smaller than the image (%s)\n", notwoe.FormatBytes(deviceSizeFlag), notwoe.FormatBytes(ddSize))
+		case isRegular && sz.deviceSize > 0:
+			if sz.deviceSize < ddSize {
+				fmt.Fprintf(stderr, "notwoe: --device-size %s is smaller than the image (%s)\n", notwoe.FormatBytes(sz.deviceSize), notwoe.FormatBytes(ddSize))
 				return 1
 			}
-			resizeTo = deviceSizeFlag
+			resizeTo = sz.deviceSize
 		case isRegular:
 			if targetExists && prelimSize > 0 && !fl.force {
 				fmt.Fprintf(stderr, "notwoe: disk image file %s (%s) is smaller than the image (%s); pass --force to resize it\n", fl.device, notwoe.FormatBytes(prelimSize), notwoe.FormatBytes(ddSize))
@@ -298,36 +392,41 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 	}
 
-	// --- confirmation summary ---
-	fmt.Fprintf(stdout, "notwoe write\n")
-	fmt.Fprintf(stdout, "  Image:  %s (%s)\n", fl.image, notwoe.FormatBytes(srcInfo.Size()))
-	fmt.Fprintf(stdout, "  Device: %s%s\n", fl.device, map[bool]string{true: " (new disk image file)", false: ""}[!targetExists])
-	fmt.Fprintf(stdout, "  Mode:   %s\n", resolved)
-	if resolvedWindows {
-		if layout.Layout == "single-fat32" {
-			fmt.Fprintf(stdout, "  Partitions: %s, single FAT32 %s (device %s)\n", layout.Style, notwoe.FormatBytes(int64(layout.DataSectors)*512), notwoe.FormatBytes(winDeviceSize))
-			if layout.InstallSplitParts > 1 {
-				fmt.Fprintf(stdout, "  Install:  %s split into %d parts (max %s each)\n", layout.InstallImage, layout.InstallSplitParts, notwoe.FormatBytes(layout.SplitPartSize))
+	if phase != phaseWrite {
+		// --- confirmation summary ---
+		fmt.Fprintf(stdout, "notwoe write\n")
+		fmt.Fprintf(stdout, "  Image:  %s (%s)\n", fl.image, notwoe.FormatBytes(srcInfo.Size()))
+		fmt.Fprintf(stdout, "  Device: %s%s\n", fl.device, map[bool]string{true: " (new disk image file)", false: ""}[!targetExists])
+		fmt.Fprintf(stdout, "  Mode:   %s\n", resolved)
+		if resolvedWindows {
+			if layout.Layout == "single-fat32" {
+				fmt.Fprintf(stdout, "  Partitions: %s, single FAT32 %s (device %s)\n", layout.Style, notwoe.FormatBytes(int64(layout.DataSectors)*512), notwoe.FormatBytes(winDeviceSize))
+				if layout.InstallSplitParts > 1 {
+					fmt.Fprintf(stdout, "  Install:  %s split into %d parts (max %s each)\n", layout.InstallImage, layout.InstallSplitParts, notwoe.FormatBytes(layout.SplitPartSize))
+				}
+			} else {
+				fmt.Fprintf(stdout, "  Partitions: %s, ESP %s + data %s (device %s)\n", layout.Style, notwoe.FormatBytes(layout.ESPSizeBytes), notwoe.FormatBytes(int64(layout.DataSectors)*512), notwoe.FormatBytes(winDeviceSize))
+			}
+			if layout.BootMode == "legacy" {
+				fmt.Fprintln(stdout, "  Boot:   legacy BIOS (MBR/VBR boot code installed)")
+			}
+			fmt.Fprintf(stdout, "  Label:  %s\n", layout.Label)
+			if !src.Info().Windows.IsWindows {
+				fmt.Fprintln(stdout, "  WARNING: image was not detected as a Windows installation medium (forced)")
 			}
 		} else {
-			fmt.Fprintf(stdout, "  Partitions: %s, ESP %s + data %s (device %s)\n", layout.Style, notwoe.FormatBytes(layout.ESPSizeBytes), notwoe.FormatBytes(int64(layout.DataSectors)*512), notwoe.FormatBytes(winDeviceSize))
+			fmt.Fprintf(stdout, "  Bytes:  %s (raw copy to start of device)\n", notwoe.FormatBytes(winDeviceSize))
 		}
-		if layout.BootMode == "legacy" {
-			fmt.Fprintln(stdout, "  Boot:   legacy BIOS (MBR/VBR boot code installed)")
+		fmt.Fprintf(stdout, "  Verify: %v (SHA-256 read-back)\n", verify)
+		if fl.checkFlash {
+			fmt.Fprintf(stdout, "  Flash check: bad-block/integrity, %d pass(es) before writing (slow)\n", fl.integrityPasses)
 		}
-		fmt.Fprintf(stdout, "  Label:  %s\n", layout.Label)
-		if !src.Info().Windows.IsWindows {
-			fmt.Fprintln(stdout, "  WARNING: image was not detected as a Windows installation medium (forced)")
-		}
-	} else {
-		fmt.Fprintf(stdout, "  Bytes:  %s (raw copy to start of device)\n", notwoe.FormatBytes(winDeviceSize))
+		fmt.Fprintln(stdout, "  WARNING: all data on the target device will be overwritten.")
 	}
-	fmt.Fprintf(stdout, "  Verify: %v (SHA-256 read-back)\n", verify)
-	if fl.checkFlash {
-		fmt.Fprintf(stdout, "  Flash check: bad-block/integrity, %d pass(es) before writing (slow)\n", fl.integrityPasses)
+	if phase == phasePreflight {
+		return 0
 	}
-	fmt.Fprintln(stdout, "  WARNING: all data on the target device will be overwritten.")
-	if !fl.yes {
+	if !fl.yes && !skipConfirm {
 		fmt.Fprint(stderr, "Type YES to continue: ")
 		line, _ := bufio.NewReader(stdin).ReadString('\n')
 		if strings.TrimSpace(line) != "YES" {

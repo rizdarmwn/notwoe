@@ -64,6 +64,7 @@ Examples:
   notwoe write --image ubuntu.iso --device /dev/sdb --mode dd
   notwoe write --image Win11.iso --device /dev/sdb --mode windows --yes
   notwoe write --image Win11.iso --device disk.img --mode windows --device-size 16GiB
+  notwoe write --image ubuntu.iso --device /dev/sdb --device /dev/sdc --mode dd --yes
 
 Run 'notwoe <command> --help' for command flags.
 `

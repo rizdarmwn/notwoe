@@ -136,6 +136,19 @@ notwoe check-update [--json]
 | `--check-flash`, `--integrity-passes N` | Bad-block/flash-integrity check before writing (1–8 passes, default 1) |
 | `--allow-non-windows` | Windows mode on non-Windows images |
 
+## Bulk writes
+
+Write one image to several devices in a single session: tick **Bulk
+mode** in the GUI device section (or repeat `--device` on the CLI).
+Every target is preflighted before anything is written and confirmed
+once; devices are then written one after another, continuing past
+individual failures. One administrator password prompt covers all
+privileged devices. The results list each device as done (verified),
+failed, cancelled mid-write, or not attempted — a partial batch exits
+non-zero (CLI) and can be re-run by selecting only the devices that
+still need the image. Single-device tools (bootloader repair,
+standalone flash check) are unavailable while Bulk mode is on.
+
 ## Safety
 
 - Refuses `--image` == `--device`, mounted devices (unless `--force`), the
