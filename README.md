@@ -1,9 +1,35 @@
-# notwoe
+<p align="center">
+  <img src="cmd/notwoe-gui/resources/icon.png" width="128"
+       alt="notwoe logo">
+</p>
 
-Cross-platform ISO writer with a CLI and a native desktop UI, in pure Go.
+<h1 align="center">notwoe</h1>
+
+<p align="center">
+  <strong>Cross-platform ISO writer with a CLI and a native
+  desktop UI, in pure Go.</strong>
+</p>
+
 The backend (image reading, write modes, FAT32/exFAT/GPT writers) is a
 stdlib-only library; the GUI's only third-party dependency is
 [MyGo](https://mygo.run/).
+
+<p align="center">
+  <img src="screenshots/gui-windows.png" width="880"
+       alt="notwoe GUI with a Windows 11 image loaded: detected
+       layout, partition bar, and the three-step flow">
+</p>
+
+<p align="center"><em>Windows 11 media detected automatically —
+layout, partition bar, and verification at a glance.</em></p>
+
+<p align="center">
+  <img src="screenshots/gui-idle.png" width="880"
+       alt="notwoe GUI at first launch">
+</p>
+
+<p align="center"><em>At first launch: choose an image, choose a
+device, click Write.</em></p>
 
 ## Modes
 
