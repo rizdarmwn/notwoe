@@ -93,7 +93,7 @@ func RepairBootloader(src *Source, dev *BlockDevice, opts WindowsOptions) (strin
 		return "", err
 	}
 
-	espPlans, espTrackers := trackedPlanFiles(src, espFiles)
+	espPlans, espTrackers := trackedPlanFiles(src, espFiles, opts.Verify)
 	espPlan, err := planFAT32(espPlans, fat32Options{
 		Label:             label,
 		VolumeID:          volumeID,

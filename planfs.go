@@ -145,3 +145,160 @@ func collectPlanNodes(root *planNode) (dirs []*planNode, files []*planNode) {
 	walk(root)
 	return dirs, files
 }
+
+// streamBufSize is the chunk size for the pipelined copy loops,
+// streamBufferLen the number of chunks in flight (also the pooled
+// buffer count — buffers are reused, never allocated per chunk).
+const (
+	streamBufSize   = 1 << 20
+	streamBufferLen = 4
+)
+
+// streamCopy copies rc to dst through a small producer/consumer
+// pipeline: the producer reads (hashing, when rc is a tracking tee)
+// while the caller writes, so read+hash latency overlaps device
+// writes instead of serializing with them per chunk. progress, when
+// non-nil, is called with each written chunk's byte count and may
+// abort the copy by returning an error (e.g. ErrCancelled).
+func streamCopy(dst io.Writer, rc io.ReadCloser, progress func(int64) error) (int64, error) {
+	type chunk struct {
+		buf []byte
+		n   int
+		err error
+	}
+	const (
+		streamBufSize   = 1 << 20
+		streamBufferLen = 4
+	)
+	ch := make(chan chunk, streamBufferLen)
+	done := make(chan struct{})
+	defer close(done)
+	// Fixed buffer pool: allocating a fresh chunk per read made GC
+	// zeroing dominate (measured: memclr/alloc churn exceeded hashing).
+	pool := make(chan []byte, streamBufferLen)
+	for i := 0; i < streamBufferLen; i++ {
+		pool <- make([]byte, streamBufSize)
+	}
+	go func() {
+		defer close(ch)
+		for {
+			var buf []byte
+			select {
+			case buf = <-pool:
+			case <-done:
+				return
+			}
+			n, rerr := rc.Read(buf)
+			if n > 0 {
+				select {
+				case ch <- chunk{buf, n, rerr}:
+				case <-done:
+					return
+				}
+				if rerr != nil {
+					return
+				}
+				continue
+			}
+			pool <- buf
+			if rerr != nil {
+				select {
+				case ch <- chunk{n: 0, err: rerr}:
+				case <-done:
+				}
+			}
+			return
+		}
+	}()
+	var copied int64
+	for c := range ch {
+		if c.n > 0 {
+			nw, werr := dst.Write(c.buf[:c.n])
+			copied += int64(nw)
+			if progress != nil {
+				if perr := progress(int64(nw)); perr != nil {
+					return copied, perr
+				}
+			}
+			if werr != nil {
+				return copied, fmt.Errorf("writing data: %w", werr)
+			}
+			if nw != c.n {
+				return copied, fmt.Errorf("short write")
+			}
+			pool <- c.buf
+		}
+		if c.err != nil {
+			if c.err == io.EOF {
+				break
+			}
+			return copied, fmt.Errorf("reading source: %w", c.err)
+		}
+	}
+	return copied, nil
+}
+
+// streamHashCopy copies rc into w (a hashing writer) through a small
+// pipeline — producer reads device chunks while the consumer hashes
+// them — the read/hash counterpart of streamCopy. Errors from either
+// side are returned as-is; the caller's context wrap applies.
+func streamHashCopy(w io.Writer, rc io.ReadCloser) error {
+	type chunk struct {
+		buf []byte
+		n   int
+		err error
+	}
+	ch := make(chan chunk, 4)
+	done := make(chan struct{})
+	defer close(done)
+	pool := make(chan []byte, streamBufferLen)
+	for i := 0; i < streamBufferLen; i++ {
+		pool <- make([]byte, streamBufSize)
+	}
+	go func() {
+		defer close(ch)
+		for {
+			var buf []byte
+			select {
+			case buf = <-pool:
+			case <-done:
+				return
+			}
+			n, rerr := rc.Read(buf)
+			if n > 0 {
+				select {
+				case ch <- chunk{buf, n, rerr}:
+				case <-done:
+					return
+				}
+				if rerr != nil {
+					return
+				}
+				continue
+			}
+			pool <- buf
+			if rerr != nil {
+				select {
+				case ch <- chunk{n: 0, err: rerr}:
+				case <-done:
+				}
+			}
+			return
+		}
+	}()
+	for c := range ch {
+		if c.n > 0 {
+			if _, werr := w.Write(c.buf[:c.n]); werr != nil {
+				return werr
+			}
+			pool <- c.buf
+		}
+		if c.err != nil {
+			if c.err == io.EOF {
+				return nil
+			}
+			return c.err
+		}
+	}
+	return nil
+}

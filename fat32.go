@@ -523,37 +523,14 @@ func writeFAT32(w io.WriterAt, partitionOffset int64, partitionSectors uint64, p
 			return fmt.Errorf("%s: %w", node.path, err)
 		}
 		dst := &writerAtOffset{w: w, off: clusterOffset(info.startCluster)}
-		buf := make([]byte, 1<<18)
-		var copied int64
-		for {
-			nr, er := rc.Read(buf)
-			if nr > 0 {
-				nw, ew := dst.Write(buf[:nr])
-				copied += int64(nw)
-				if progress != nil {
-					if perr := progress(int64(nw)); perr != nil {
-						rc.Close()
-						return perr
-					}
-				}
-				if ew != nil {
-					rc.Close()
-					return fmt.Errorf("%s: writing data: %w", node.path, ew)
-				}
-				if nw != nr {
-					rc.Close()
-					return fmt.Errorf("%s: short write", node.path)
-				}
-			}
-			if er == io.EOF {
-				break
-			}
-			if er != nil {
-				rc.Close()
-				return fmt.Errorf("%s: reading source: %w", node.path, er)
-			}
-		}
+		copied, cerr := streamCopy(dst, rc, progress)
 		rc.Close()
+		if cerr != nil {
+			if cerr == ErrCancelled {
+				return cerr
+			}
+			return fmt.Errorf("%s: %w", node.path, cerr)
+		}
 		if copied != node.size {
 			return fmt.Errorf("%s: source changed size during write (%d of %d bytes)", node.path, copied, node.size)
 		}

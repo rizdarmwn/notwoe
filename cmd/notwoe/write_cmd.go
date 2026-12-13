@@ -483,8 +483,10 @@ func runWriteOne(fl writeFlags, sz parsedSizes, stdin io.Reader, stdout, stderr 
 		}
 		if res.InstallSplitParts > 1 {
 			fmt.Fprintf(stdout, "  Install image: %s split into %d parts\n", res.InstallImage, res.InstallSplitParts)
-		} else if res.InstallImage != "" {
+		} else if res.InstallImage != "" && res.InstallSHA256 != "" {
 			fmt.Fprintf(stdout, "  Install image: %s sha256:%s\n", res.InstallImage, res.InstallSHA256)
+		} else if res.InstallImage != "" {
+			fmt.Fprintf(stdout, "  Install image: %s (not hashed: verification off)\n", res.InstallImage)
 		}
 		if res.Verified {
 			fmt.Fprintln(stdout, "  Verification: SHA-256 read-back OK")

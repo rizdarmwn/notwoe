@@ -520,8 +520,10 @@ func (p *preparedWrite) execute(prog *notwoe.ProgressReporter) (string, error) {
 		}
 		if res.InstallSplitParts > 1 {
 			fmt.Fprintf(&b, "Install image: %s split into %d parts\n", res.InstallImage, res.InstallSplitParts)
-		} else if res.InstallImage != "" {
+		} else if res.InstallImage != "" && res.InstallSHA256 != "" {
 			fmt.Fprintf(&b, "Install image: %s sha256:%s\n", res.InstallImage, res.InstallSHA256)
+		} else if res.InstallImage != "" {
+			fmt.Fprintf(&b, "Install image: %s (not hashed: verification off)\n", res.InstallImage)
 		}
 		if res.Verified {
 			b.WriteString("Verification: SHA-256 read-back OK")

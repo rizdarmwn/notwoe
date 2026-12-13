@@ -107,27 +107,39 @@ type planInput struct {
 }
 
 // trackedPlanInputs wraps plan inputs so every opened file's SHA-256 is
-// captured for read-back verification.
-func trackedPlanInputs(inputs []planInput) ([]planFile, map[string]*fileTracker) {
+// captured for read-back verification. With track=false the openers
+// pass through unhashed: callers that do not verify (verification off,
+// layout planning) must not pay a full extra hash pass over every
+// written byte for a fingerprint nobody will compare.
+func trackedPlanInputs(inputs []planInput, track bool) ([]planFile, map[string]*fileTracker) {
 	trackers := map[string]*fileTracker{}
 	out := make([]planFile, 0, len(inputs))
 	for _, in := range inputs {
 		pf := planFile{Path: in.Path, Size: in.Size, IsDir: in.IsDir, ModTime: in.ModTime}
 		if !in.IsDir {
-			tr := &fileTracker{}
-			trackers[strings.ToLower(in.Path)] = tr
 			open := in.Open
-			pf.Open = func() (io.ReadCloser, error) {
-				if open == nil {
-					return nil, fmt.Errorf("%s: no reader for file data", in.Path)
+			if track {
+				tr := &fileTracker{}
+				trackers[strings.ToLower(in.Path)] = tr
+				pf.Open = func() (io.ReadCloser, error) {
+					if open == nil {
+						return nil, fmt.Errorf("%s: no reader for file data", in.Path)
+					}
+					rc, err := open()
+					if err != nil {
+						return nil, err
+					}
+					h := sha256.New()
+					tr.h = h
+					return &teeReadCloser{r: io.TeeReader(rc, h), c: rc}, nil
 				}
-				rc, err := open()
-				if err != nil {
-					return nil, err
+			} else {
+				pf.Open = func() (io.ReadCloser, error) {
+					if open == nil {
+						return nil, fmt.Errorf("%s: no reader for file data", in.Path)
+					}
+					return open()
 				}
-				h := sha256.New()
-				tr.h = h
-				return &teeReadCloser{r: io.TeeReader(rc, h), c: rc}, nil
 			}
 		}
 		out = append(out, pf)
@@ -148,8 +160,8 @@ func sourcePlanInputs(src *Source, files []SourceFile) []planInput {
 	return inputs
 }
 
-func trackedPlanFiles(src *Source, files []SourceFile) ([]planFile, map[string]*fileTracker) {
-	return trackedPlanInputs(sourcePlanInputs(src, files))
+func trackedPlanFiles(src *Source, files []SourceFile, track bool) ([]planFile, map[string]*fileTracker) {
+	return trackedPlanInputs(sourcePlanInputs(src, files), track)
 }
 
 // installPlanInfo describes how the install image will be written.
@@ -449,7 +461,7 @@ func ComputeWindowsLayout(src *Source, deviceSize int64, opts WindowsOptions) (*
 		return nil, fmt.Errorf("no UEFI boot files (efi/) found in image; cannot create a bootable Windows USB in windows mode (use --mode dd)")
 	}
 	// Plans for sizing (readers not invoked by planners).
-	espPlans, _ := trackedPlanFiles(src, espFiles)
+	espPlans, _ := trackedPlanFiles(src, espFiles, false)
 	espPlan, err := planFAT32(espPlans, fat32Options{Label: label, VolumeID: opts.VolumeID, AllowSmall: deviceSize > 0 && deviceSize < 512<<20, SectorsPerCluster: espSpc})
 	if err != nil {
 		return nil, fmt.Errorf("planning ESP: %w", err)
@@ -458,7 +470,7 @@ func ComputeWindowsLayout(src *Source, deviceSize int64, opts WindowsOptions) (*
 	if err != nil {
 		return nil, err
 	}
-	dataPlans, _ := trackedPlanInputs(dataInputs)
+	dataPlans, _ := trackedPlanInputs(dataInputs, false)
 	var DataRequired int64
 	var planDataClusterBytes int64
 	if dataFormat == "fat32" {
@@ -584,12 +596,12 @@ func ComputeWindowsLayout(src *Source, deviceSize int64, opts WindowsOptions) (*
 // requirement and headroom, rounded up to a GiB. It is a planning estimate
 // for defaults in frontends — ComputeWindowsLayout remains authoritative.
 func SuggestedSizes(src *Source) (espBytes, deviceBytes int64, err error) {
-	espPlans, _ := trackedPlanFiles(src, espFilesForWindows(src.Files()))
+	espPlans, _ := trackedPlanFiles(src, espFilesForWindows(src.Files()), false)
 	espPlan, err := planFAT32(espPlans, fat32Options{Label: "SUGGESTED"})
 	if err != nil {
 		return 0, 0, fmt.Errorf("planning ESP: %w", err)
 	}
-	dataPlans, _ := trackedPlanFiles(src, src.Files())
+	dataPlans, _ := trackedPlanFiles(src, src.Files(), false)
 	dataPlan, err := planEXFAT(dataPlans, exfatOptions{Label: "SUGGESTED"})
 	if err != nil {
 		return 0, 0, fmt.Errorf("planning data partition: %w", err)
@@ -627,7 +639,7 @@ func WriteWindowsImage(src *Source, dev *BlockDevice, opts WindowsOptions) (Wind
 	if berr != nil {
 		return res, berr
 	}
-	dataPlans, dataTrackers := trackedPlanInputs(dataInputs)
+	dataPlans, dataTrackers := trackedPlanInputs(dataInputs, opts.Verify)
 	res.DataBytes = sumPlanInputSizes(dataInputs)
 	res.InstallImage = installInfo.image
 	res.InstallSplitParts = installInfo.parts
@@ -637,7 +649,7 @@ func WriteWindowsImage(src *Source, dev *BlockDevice, opts WindowsOptions) (Wind
 	}
 
 	res.ESPBytes = sumFileSizes(layout.espFiles)
-	espPlans, espTrackers := trackedPlanFiles(src, layout.espFiles)
+	espPlans, espTrackers := trackedPlanFiles(src, layout.espFiles, opts.Verify)
 	espSpc, serr := fat32SectorsFromBytes(opts.ESPClusterSize)
 	if serr != nil {
 		return res, serr
@@ -935,7 +947,7 @@ func verifyFATPartition(dev *BlockDevice, offset int64, expected map[string]stri
 			return fmt.Errorf("verifying %s: %w", what, err)
 		}
 		h := sha256.New()
-		_, err = io.CopyBuffer(&hashWriter{h: h, prog: prog}, rc, make([]byte, 1<<18))
+		err = streamHashCopy(&hashWriter{h: h, prog: prog}, rc)
 		rc.Close()
 		if err != nil {
 			return fmt.Errorf("verifying %s: reading %s: %w", what, e.Path, err)
@@ -978,7 +990,7 @@ func verifyEXFATPartition(dev *BlockDevice, offset int64, expected map[string]st
 			return fmt.Errorf("verifying data partition: %w", err)
 		}
 		h := sha256.New()
-		_, err = io.CopyBuffer(&hashWriter{h: h, prog: prog}, rc, make([]byte, 1<<18))
+		err = streamHashCopy(&hashWriter{h: h, prog: prog}, rc)
 		rc.Close()
 		if err != nil {
 			return fmt.Errorf("verifying data partition: reading %s: %w", e.Path, err)
