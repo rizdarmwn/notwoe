@@ -35,6 +35,9 @@ Write flags:
                         partitioned USB (UEFI).
   --partition-style gpt|mbr
                         Partition table for windows mode (default gpt)
+  --data-format exfat|fat32
+                        Data partition format in windows mode (default
+                        exfat; fat32 cannot hold files over 4 GiB)
   --label <text>       Volume label (default: from ISO volume id)
   --esp-size <size>     EFI system partition size e.g. 512MiB (auto by default)
   --device-size <size>  Size for a new/empty disk-image file (windows mode)

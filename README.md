@@ -68,6 +68,13 @@ make gui-appimage         # portable AppImage build
 make gui-windows-portable # plain Windows portable exe
 ```
 
+If writing fails for lack of permission, the GUI asks for the administrator
+password (asked in the app's own dialog, fed to `sudo` for the helper;
+pkexec/UAC remain as fallbacks) and runs **only the write step** elevated
+via a hidden `write-helper` mode of the same binary — the GUI itself
+never needs sudo (don't run the GUI/AppImage itself with sudo; that breaks
+the display session).
+
 MyGo itself has no AppImage output (Linux formats are `deb`/`rpm`/`pkgbuild`),
 hence the wrapper script; like the packages it needs GTK 4.14+ on the host.
 

@@ -250,3 +250,86 @@ func TestWindowsModeDeviceTooSmall(t *testing.T) {
 		t.Errorf("device modified despite too-small rejection")
 	}
 }
+
+func TestWindowsModeFAT32Data(t *testing.T) {
+	isoFiles, contents := windowsISOFiles()
+	img := testimage.Build(isoFiles, "WINTEST", true, false)
+	isoPath := writeTempImage(t, "win.iso", img)
+	src, err := OpenSource(isoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	dev, devPath := makeDeviceFile(t, 1<<30)
+	res, err := WriteWindowsImage(src, dev, WindowsOptions{
+		PartitionStyle: "gpt",
+		DataFormat:     "fat32",
+		Verify:         true,
+		VolumeID:       0x55556666,
+	})
+	if err != nil {
+		t.Fatalf("WriteWindowsImage(fat32): %v", err)
+	}
+	if res.DataFormat != "fat32" {
+		t.Errorf("DataFormat=%q want fat32", res.DataFormat)
+	}
+	raw, err := os.Open(devPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	parts, _, err := ReadGPT(raw, uint64(1<<30)/512)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parts) != 2 {
+		t.Fatalf("got %d partitions", len(parts))
+	}
+	fr, err := openFAT32(raw, int64(parts[1].StartSector*512))
+	if err != nil {
+		t.Fatalf("openFAT32 data partition: %v", err)
+	}
+	entries, err := fr.ListFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, e := range entries {
+		if strings.EqualFold(e.Path, "sources/install.wim") {
+			found = true
+			rc, _ := fr.Open(e)
+			got, _ := io.ReadAll(rc)
+			rc.Close()
+			if !bytes.Equal(got, contents["sources/install.wim"]) {
+				t.Errorf("install.wim content mismatch on FAT32 data partition")
+			}
+		}
+	}
+	if !found {
+		t.Errorf("install.wim not found on FAT32 data partition")
+	}
+}
+
+func TestWindowsLayoutInvalidDataFormat(t *testing.T) {
+	isoFiles, _ := windowsISOFiles()
+	img := testimage.Build(isoFiles, "WINTEST", true, false)
+	isoPath := writeTempImage(t, "win.iso", img)
+	src, err := OpenSource(isoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	if _, err := ComputeWindowsLayout(src, 1<<30, WindowsOptions{DataFormat: "ntfs"}); err == nil {
+		t.Fatalf("expected invalid data format error")
+	} else if !strings.Contains(err.Error(), "invalid data format") {
+		t.Errorf("unexpected error: %v", err)
+	}
+	// Default (empty) must normalize to exFAT.
+	layout, err := ComputeWindowsLayout(src, 1<<30, WindowsOptions{})
+	if err != nil {
+		t.Fatalf("ComputeWindowsLayout(default): %v", err)
+	}
+	if layout.DataFormat != "exfat" {
+		t.Errorf("DataFormat=%q want exfat default", layout.DataFormat)
+	}
+}

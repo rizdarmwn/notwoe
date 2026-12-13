@@ -6,18 +6,52 @@ package main
 // the write on a goroutine with progress callbacks.
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"strings"
 
 	"github.com/rizdarmwn/notwoe"
 )
 
+// permissionError marks failures caused by insufficient privileges on a
+// path, so the GUI can offer to relaunch elevated instead of just failing.
+type permissionError struct {
+	path string
+	err  error
+}
+
+func (e *permissionError) Error() string {
+	return fmt.Sprintf("permission denied accessing %s: %v", e.path, e.err)
+}
+
+func (e *permissionError) Unwrap() error { return e.err }
+
+// wrapPermission converts an fs.ErrPermission failure into a
+// permissionError for path; other errors pass through unchanged.
+func wrapPermission(path string, err error) error {
+	if err == nil || !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	var pe *permissionError
+	if errors.As(err, &pe) {
+		return err
+	}
+	return &permissionError{path: path, err: err}
+}
+
+func isPermissionError(err error) bool {
+	var pe *permissionError
+	return errors.As(err, &pe)
+}
+
 type writeRequest struct {
 	imagePath      string
 	devicePath     string
 	mode           string // auto, dd, windows
 	partitionStyle string // gpt, mbr (windows mode)
+	dataFormat     string // exfat (default) or fat32 (windows mode)
 	label          string
 	espSize        int64
 	deviceSize     int64 // for a new/empty disk-image file
@@ -88,7 +122,7 @@ func prepareWrite(req writeRequest) (*preparedWrite, error) {
 		} else {
 			sz, err := notwoe.ProbeDeviceSize(req.devicePath)
 			if err != nil {
-				return nil, fmt.Errorf("cannot determine size of %s: %w", req.devicePath, err)
+				return nil, wrapPermission(req.devicePath, fmt.Errorf("cannot determine size of %s: %w", req.devicePath, err))
 			}
 			prelimSize = sz
 		}
@@ -124,6 +158,7 @@ func prepareWrite(req writeRequest) (*preparedWrite, error) {
 
 	winOpts := notwoe.WindowsOptions{
 		PartitionStyle: req.partitionStyle,
+		DataFormat:     req.dataFormat,
 		Label:          req.label,
 		ESPSize:        req.espSize,
 		Force:          req.force,
@@ -168,7 +203,7 @@ func prepareWrite(req writeRequest) (*preparedWrite, error) {
 		} else {
 			sz, err := notwoe.ProbeDeviceSize(req.imagePath)
 			if err != nil {
-				return nil, fmt.Errorf("cannot determine image size: %w", err)
+				return nil, wrapPermission(req.imagePath, err)
 			}
 			ddSize = sz
 		}
@@ -208,10 +243,16 @@ func prepareWrite(req writeRequest) (*preparedWrite, error) {
 
 func (p *preparedWrite) buildSummary(imageSize int64) string {
 	var b strings.Builder
+	fmt.Fprintf(&b, "WARNING: ALL DATA ON %s WILL BE WIPED CLEAN.\n\n", p.req.devicePath)
 	fmt.Fprintf(&b, "Image:  %s (%s)\n", p.req.imagePath, notwoe.FormatBytes(imageSize))
 	fmt.Fprintf(&b, "Device: %s\n", p.req.devicePath)
 	fmt.Fprintf(&b, "Mode:   %s\n", p.mode)
 	if p.mode == "windows" {
+		dataFmt := "exFAT"
+		if p.layout.DataFormat == "fat32" {
+			dataFmt = "FAT32"
+		}
+		fmt.Fprintf(&b, "Format: ESP FAT32 + data %s\n", dataFmt)
 		fmt.Fprintf(&b, "Partitions: %s, ESP %s + data %s (device %s)\n",
 			p.layout.Style, notwoe.FormatBytes(p.layout.ESPSizeBytes),
 			notwoe.FormatBytes(int64(p.layout.DataSectors)*512), notwoe.FormatBytes(p.winDeviceSize))
@@ -220,10 +261,10 @@ func (p *preparedWrite) buildSummary(imageSize int64) string {
 			b.WriteString("WARNING: image was not detected as a Windows installation medium (forced)\n")
 		}
 	} else {
+		b.WriteString("Format: raw image copy (no filesystem created)\n")
 		fmt.Fprintf(&b, "Bytes:  %s (raw copy to start of device)\n", notwoe.FormatBytes(p.winDeviceSize))
 	}
-	fmt.Fprintf(&b, "Verify: %v (SHA-256 read-back)\n", p.req.verify)
-	b.WriteString("WARNING: all data on the target device will be overwritten.")
+	fmt.Fprintf(&b, "Verify: %v (SHA-256 read-back)", p.req.verify)
 	return b.String()
 }
 
@@ -233,7 +274,7 @@ func (p *preparedWrite) execute(prog *notwoe.ProgressReporter) (string, error) {
 	defer p.close()
 	dev, err := notwoe.OpenBlockDevice(p.req.devicePath, !p.targetExists)
 	if err != nil {
-		return "", err
+		return "", wrapPermission(p.req.devicePath, err)
 	}
 	defer dev.Close()
 	if dev.IsRegular() && p.resizeTo > 0 && p.resizeTo != dev.Size() {

@@ -6,3 +6,5 @@
 *.img
 *.iso
 /isos
+/notwoe-gui
+/notwoe-gui.exe

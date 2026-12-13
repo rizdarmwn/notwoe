@@ -23,6 +23,7 @@ import (
 
 type WindowsOptions struct {
 	PartitionStyle string // "gpt" (default) or "mbr"
+	DataFormat     string // data-partition format: "exfat" (default) or "fat32"
 	Label          string
 	ESPSize        int64 // bytes; 0 = auto (min 256 MiB)
 	Force          bool  // allow images that do not look like Windows install media
@@ -34,6 +35,7 @@ type WindowsOptions struct {
 
 type WindowsResult struct {
 	PartitionStyle string
+	DataFormat     string // "exfat" or "fat32" (ESP is always FAT32)
 	Partitions     []PartitionSpec
 	ESPBytes       int64
 	DataBytes      int64
@@ -135,6 +137,28 @@ type WindowsLayout struct {
 	DataRequired int64
 	TotalSectors uint64
 	Style        string
+	DataFormat   string // "exfat" (default) or "fat32"
+}
+
+// normalizeDataFormat validates the data-partition format option,
+// defaulting to exFAT.
+func normalizeDataFormat(f string) (string, error) {
+	f = strings.ToLower(strings.TrimSpace(f))
+	if f == "" {
+		return "exfat", nil
+	}
+	if f == "exfat" || f == "fat32" {
+		return f, nil
+	}
+	return "", fmt.Errorf("invalid data format %q (want exfat or fat32)", f)
+}
+
+// dataFormatDisplay is the human-readable name of a data format.
+func dataFormatDisplay(f string) string {
+	if f == "fat32" {
+		return "FAT32"
+	}
+	return "exFAT"
 }
 
 func ComputeWindowsLayout(src *Source, deviceSize int64, opts WindowsOptions) (*WindowsLayout, error) {
@@ -144,6 +168,10 @@ func ComputeWindowsLayout(src *Source, deviceSize int64, opts WindowsOptions) (*
 	}
 	if style != "gpt" && style != "mbr" {
 		return nil, fmt.Errorf("invalid partition style %q (want gpt or mbr)", opts.PartitionStyle)
+	}
+	dataFormat, err := normalizeDataFormat(opts.DataFormat)
+	if err != nil {
+		return nil, err
 	}
 	win := src.info.Windows
 	if !win.IsWindows && !opts.Force {
@@ -167,12 +195,21 @@ func ComputeWindowsLayout(src *Source, deviceSize int64, opts WindowsOptions) (*
 		return nil, fmt.Errorf("planning ESP: %w", err)
 	}
 	dataPlans, _ := trackedPlanFiles(src, src.Files())
-	dataPlan, err := planEXFAT(dataPlans, exfatOptions{Label: label, VolumeID: opts.VolumeID})
-	if err != nil {
-		return nil, fmt.Errorf("planning data partition: %w", err)
+	var DataRequired int64
+	if dataFormat == "fat32" {
+		fatDataPlan, err := planFAT32(dataPlans, fat32Options{Label: label, VolumeID: opts.VolumeID, AllowSmall: deviceSize > 0 && deviceSize < 512<<20})
+		if err != nil {
+			return nil, fmt.Errorf("planning data partition (FAT32): %w", err)
+		}
+		DataRequired = fatDataPlan.requiredBytes()
+	} else {
+		dataPlan, err := planEXFAT(dataPlans, exfatOptions{Label: label, VolumeID: opts.VolumeID})
+		if err != nil {
+			return nil, fmt.Errorf("planning data partition: %w", err)
+		}
+		DataRequired = dataPlan.requiredBytes()
 	}
 	ESPRequired := espPlan.requiredBytes()
-	DataRequired := dataPlan.requiredBytes()
 
 	if deviceSize <= 0 {
 		return nil, fmt.Errorf("device size unknown; for a new/empty regular file pass --device-size")
@@ -227,6 +264,7 @@ func ComputeWindowsLayout(src *Source, deviceSize int64, opts WindowsOptions) (*
 		DataRequired: DataRequired,
 		TotalSectors: TotalSectors,
 		Style:        style,
+		DataFormat:   dataFormat,
 	}, nil
 }
 
@@ -271,6 +309,7 @@ func WriteWindowsImage(src *Source, dev *BlockDevice, opts WindowsOptions) (Wind
 	}
 	res.Label = layout.Label
 	res.PartitionStyle = layout.Style
+	res.DataFormat = layout.DataFormat
 	res.ESPBytes = sumFileSizes(layout.espFiles)
 	res.DataBytes = sumFileSizes(src.Files())
 
@@ -280,7 +319,13 @@ func WriteWindowsImage(src *Source, dev *BlockDevice, opts WindowsOptions) (Wind
 	if err != nil {
 		return res, err
 	}
-	dataPlan, err := planEXFAT(dataPlans, exfatOptions{Label: layout.Label, VolumeID: opts.VolumeID})
+	var exfatDataPlan *exfatPlan
+	var fat32DataPlan *fat32Plan
+	if layout.DataFormat == "fat32" {
+		fat32DataPlan, err = planFAT32(dataPlans, fat32Options{Label: layout.Label, VolumeID: opts.VolumeID, AllowSmall: dev.Size() > 0 && dev.Size() < 512<<20})
+	} else {
+		exfatDataPlan, err = planEXFAT(dataPlans, exfatOptions{Label: layout.Label, VolumeID: opts.VolumeID})
+	}
 	if err != nil {
 		return res, err
 	}
@@ -300,9 +345,15 @@ func WriteWindowsImage(src *Source, dev *BlockDevice, opts WindowsOptions) (Wind
 	}
 	if prog != nil {
 		prog.EndPhase()
-		prog.StartPhase("Writing data partition (exFAT)", res.DataBytes)
+		prog.StartPhase(fmt.Sprintf("Writing data partition (%s)", dataFormatDisplay(layout.DataFormat)), res.DataBytes)
 	}
-	if err := writeEXFAT(dev, int64(layout.DataStart*512), layout.DataSectors, dataPlan,
+	if layout.DataFormat == "fat32" {
+		if err := writeFAT32(dev, int64(layout.DataStart*512), layout.DataSectors, fat32DataPlan,
+			fat32Options{Label: layout.Label, VolumeID: opts.VolumeID, AllowSmall: dev.Size() > 0 && dev.Size() < 512<<20},
+			addProgress(prog)); err != nil {
+			return res, fmt.Errorf("writing data partition: %w", err)
+		}
+	} else if err := writeEXFAT(dev, int64(layout.DataStart*512), layout.DataSectors, exfatDataPlan,
 		exfatOptions{Label: layout.Label, VolumeID: opts.VolumeID}, addProgress(prog)); err != nil {
 		return res, fmt.Errorf("writing data partition: %w", err)
 	}
@@ -341,14 +392,18 @@ func WriteWindowsImage(src *Source, dev *BlockDevice, opts WindowsOptions) (Wind
 		if prog != nil {
 			prog.StartPhase("Verifying EFI system partition", res.ESPBytes)
 		}
-		if err := verifyFATPartition(dev, int64(layout.FirstStart*512), espHashes, prog); err != nil {
+		if err := verifyFATPartition(dev, int64(layout.FirstStart*512), espHashes, prog, "ESP"); err != nil {
 			return res, err
 		}
 		if prog != nil {
 			prog.EndPhase()
 			prog.StartPhase("Verifying data partition", res.DataBytes)
 		}
-		if err := verifyEXFATPartition(dev, int64(layout.DataStart*512), dataHashes, prog); err != nil {
+		if layout.DataFormat == "fat32" {
+			if err := verifyFATPartition(dev, int64(layout.DataStart*512), dataHashes, prog, "data partition"); err != nil {
+				return res, err
+			}
+		} else if err := verifyEXFATPartition(dev, int64(layout.DataStart*512), dataHashes, prog); err != nil {
 			return res, err
 		}
 		if prog != nil {
@@ -382,22 +437,26 @@ func buildPartitionSpecs(l *WindowsLayout) []PartitionSpec {
 			Number: 1, Name: "EFI System", TypeByte: 0xEF, Bootable: true,
 			StartSector: l.FirstStart, SectorCount: l.ESPSectors,
 		}
+		dataType := byte(0x07) // NTFS/exFAT
+		if l.DataFormat == "fat32" {
+			dataType = 0x0C // FAT32 LBA
+		}
 		p2 = PartitionSpec{
-			Number: 2, Name: l.Label, TypeByte: 0x07,
+			Number: 2, Name: l.Label, TypeByte: dataType,
 			StartSector: l.DataStart, SectorCount: l.DataSectors,
 		}
 	}
 	return []PartitionSpec{p1, p2}
 }
 
-func verifyFATPartition(dev *BlockDevice, offset int64, expected map[string]string, prog *ProgressReporter) error {
+func verifyFATPartition(dev *BlockDevice, offset int64, expected map[string]string, prog *ProgressReporter, what string) error {
 	fr, err := openFAT32(dev, offset)
 	if err != nil {
-		return fmt.Errorf("verifying ESP: %w", err)
+		return fmt.Errorf("verifying %s: %w", what, err)
 	}
 	entries, err := fr.ListFiles()
 	if err != nil {
-		return fmt.Errorf("verifying ESP: %w", err)
+		return fmt.Errorf("verifying %s: %w", what, err)
 	}
 	seen := map[string]bool{}
 	for _, e := range entries {
@@ -407,27 +466,27 @@ func verifyFATPartition(dev *BlockDevice, offset int64, expected map[string]stri
 		key := strings.ToLower(e.Path)
 		want, ok := expected[key]
 		if !ok {
-			return fmt.Errorf("verifying ESP: unexpected file %s", e.Path)
+			return fmt.Errorf("verifying %s: unexpected file %s", what, e.Path)
 		}
 		seen[key] = true
 		rc, err := fr.Open(e)
 		if err != nil {
-			return fmt.Errorf("verifying ESP: %w", err)
+			return fmt.Errorf("verifying %s: %w", what, err)
 		}
 		h := sha256.New()
 		_, err = io.CopyBuffer(&hashWriter{h: h, prog: prog}, rc, make([]byte, 1<<18))
 		rc.Close()
 		if err != nil {
-			return fmt.Errorf("verifying ESP: reading %s: %w", e.Path, err)
+			return fmt.Errorf("verifying %s: reading %s: %w", what, e.Path, err)
 		}
 		got := hex.EncodeToString(h.Sum(nil))
 		if got != want {
-			return fmt.Errorf("verifying ESP: %s hash mismatch (got %s want %s)", e.Path, got, want)
+			return fmt.Errorf("verifying %s: %s hash mismatch (got %s want %s)", what, e.Path, got, want)
 		}
 	}
 	for key := range expected {
 		if !seen[key] {
-			return fmt.Errorf("verifying ESP: missing file %s", key)
+			return fmt.Errorf("verifying %s: missing file %s", what, key)
 		}
 	}
 	return nil

@@ -14,10 +14,10 @@ const writeUsage = `Usage: notwoe write --image <iso> --device <dev> [--mode aut
 `
 
 type writeFlags struct {
-	image, device, mode, partitionStyle, label string
-	espSizeStr, deviceSizeStr                  string
-	force, forceSystem, yes, skipVerify        bool
-	allowNonWindows                            bool
+	image, device, mode, partitionStyle, dataFormat, label string
+	espSizeStr, deviceSizeStr                              string
+	force, forceSystem, yes, skipVerify                    bool
+	allowNonWindows                                        bool
 }
 
 func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -29,6 +29,7 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.StringVar(&fl.device, "d", "", "target block device or disk image file")
 	fs.StringVar(&fl.mode, "mode", "auto", "auto|dd|windows")
 	fs.StringVar(&fl.partitionStyle, "partition-style", "gpt", "gpt|mbr (windows mode)")
+	fs.StringVar(&fl.dataFormat, "data-format", "exfat", "exfat|fat32 data partition format (windows mode)")
 	fs.StringVar(&fl.partitionStyle, "partition", "gpt", "gpt|mbr (windows mode)")
 	fs.StringVar(&fl.label, "label", "", "volume label")
 	fs.StringVar(&fl.espSizeStr, "esp-size", "", "EFI system partition size, e.g. 512MiB")
@@ -152,6 +153,7 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	verify := !fl.skipVerify
 	winOpts := notwoe.WindowsOptions{
 		PartitionStyle: fl.partitionStyle,
+		DataFormat:     fl.dataFormat,
 		Label:          fl.label,
 		ESPSize:        espSize,
 		Force:          fl.force || fl.allowNonWindows,

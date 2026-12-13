@@ -6,7 +6,10 @@ package main
 import (
 	"context"
 	_ "embed"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -73,7 +76,8 @@ type imageSummary struct {
 	text          string // first-line summary (format, volume, files, size)
 	kindLine      string // bold identification line: Windows / Linux / unknown
 	isWindows     bool
-	hasBoot       bool // any bootable El Torito entry (BIOS or UEFI)
+	installSize   int64 // install image size when detected (0 = none)
+	hasBoot       bool  // any bootable El Torito entry (BIOS or UEFI)
 	empty         bool
 	espDefault    string // suggested ESP size text (Windows images)
 	deviceDefault string // suggested device size text for a new disk-image file
@@ -93,29 +97,37 @@ func formatSizeInput(n int64) string {
 }
 
 type guiApp struct {
-	win *mygo.Window
+	win            *mygo.Window
+	pendingAuthReq *writeRequest // set while the auth dialog is open (main thread only)
 
 	// Injectable dependencies (tests replace these).
 	listDevices func() ([]notwoe.DeviceInfo, error)
 	pickImage   func() (string, error)
 	confirm     func(summary string) bool
+	runElevated func(req writeRequest, password string, onProgress func(frac float64, phase string)) (string, error)
 
-	imagePath    *ui.Signal[string]
-	imageDisplay *ui.Signal[string] // what the image box shows: basename, or full path on Alt+hover
-	devicePath   *ui.Signal[string]
-	deviceChoice *ui.Signal[string]
-	modeIdx      *ui.Signal[int] // 0 DD, 1 Windows (auto-selected on image load)
-	modeIsAuto   *ui.Signal[bool]
-	partStyleIdx *ui.Signal[int] // 0 gpt, 1 mbr
-	label        *ui.Signal[string]
-	espSize      *ui.Signal[string]
-	deviceSize   *ui.Signal[string]
-	verify       *ui.Signal[bool]
-	force        *ui.Signal[bool]
-	forceSystem  *ui.Signal[bool]
-	isWindows    *ui.Signal[bool]
-	imageLoaded  *ui.Signal[bool]
-	imageHasBoot *ui.Signal[bool]
+	imagePath     *ui.Signal[string]
+	imageDisplay  *ui.Signal[string] // what the image box shows: basename, or full path on Alt+hover
+	devicePath    *ui.Signal[string]
+	deviceChoice  *ui.Signal[string]
+	deviceManual  bool            // user picked from the selector at least once (main thread only)
+	modeIdx       *ui.Signal[int] // 0 DD, 1 Windows (auto-selected on image load)
+	modeIsAuto    *ui.Signal[bool]
+	partStyleIdx  *ui.Signal[int] // 0 gpt, 1 mbr
+	dataFormatIdx *ui.Signal[int] // 0 exFAT (default), 1 FAT32 (data partition)
+	installSize   *ui.Signal[int64]
+	authOpen      *ui.Signal[bool]
+	authError     *ui.Signal[string]
+	authPassword  *ui.Signal[string]
+	label         *ui.Signal[string]
+	espSize       *ui.Signal[string]
+	deviceSize    *ui.Signal[string]
+	verify        *ui.Signal[bool]
+	force         *ui.Signal[bool]
+	forceSystem   *ui.Signal[bool]
+	isWindows     *ui.Signal[bool]
+	imageLoaded   *ui.Signal[bool]
+	imageHasBoot  *ui.Signal[bool]
 
 	writing    *ui.Signal[bool]
 	progress   *ui.Signal[float64]
@@ -126,33 +138,44 @@ type guiApp struct {
 
 func newApp() *guiApp {
 	a := &guiApp{
-		listDevices:  notwoe.ListDevices,
-		imagePath:    ui.NewSignal(""),
-		imageDisplay: ui.NewSignal(""),
-		devicePath:   ui.NewSignal(""),
-		deviceChoice: ui.NewSignal(""),
-		modeIdx:      ui.NewSignal(0),
-		modeIsAuto:   ui.NewSignal(false),
-		partStyleIdx: ui.NewSignal(0),
-		label:        ui.NewSignal(""),
-		espSize:      ui.NewSignal(""),
-		deviceSize:   ui.NewSignal(""),
-		verify:       ui.NewSignal(true),
-		force:        ui.NewSignal(false),
-		forceSystem:  ui.NewSignal(false),
-		isWindows:    ui.NewSignal(false),
-		imageLoaded:  ui.NewSignal(false),
-		imageHasBoot: ui.NewSignal(false),
-		writing:      ui.NewSignal(false),
-		progress:     ui.NewSignal(0.0),
-		phase:        ui.NewSignal(""),
-		status:       ui.NewSignal("Select an image and a device to get started."),
-		statusKind:   ui.NewSignal(0),
+		listDevices:   notwoe.ListDevices,
+		imagePath:     ui.NewSignal(""),
+		imageDisplay:  ui.NewSignal(""),
+		devicePath:    ui.NewSignal(""),
+		deviceChoice:  ui.NewSignal(""),
+		modeIdx:       ui.NewSignal(0),
+		modeIsAuto:    ui.NewSignal(false),
+		partStyleIdx:  ui.NewSignal(0),
+		dataFormatIdx: ui.NewSignal(0),
+		installSize:   ui.NewSignal(int64(0)),
+		authOpen:      ui.NewSignal(false),
+		authError:     ui.NewSignal(""),
+		authPassword:  ui.NewSignal(""),
+		label:         ui.NewSignal(""),
+		espSize:       ui.NewSignal(""),
+		deviceSize:    ui.NewSignal(""),
+		verify:        ui.NewSignal(true),
+		force:         ui.NewSignal(false),
+		forceSystem:   ui.NewSignal(false),
+		isWindows:     ui.NewSignal(false),
+		imageLoaded:   ui.NewSignal(false),
+		imageHasBoot:  ui.NewSignal(false),
+		writing:       ui.NewSignal(false),
+		progress:      ui.NewSignal(0.0),
+		phase:         ui.NewSignal(""),
+		status:        ui.NewSignal("Select an image and a device to get started."),
+		statusKind:    ui.NewSignal(0),
 	}
 	a.pickImage = a.dialogPickImage
 	a.confirm = a.dialogConfirm
+	a.runElevated = a.runElevatedHelper
 	return a
 }
+
+// noDevicePlaceholder is shown in the device selector while no removable
+// device exists (the single Select has no placeholder API, so the choice
+// signal itself holds this sentinel; it matches no device label).
+const noDevicePlaceholder = "Select device here"
 
 // deviceLabel is the Select option text. It shows model and size (and
 // serial when available) exactly once; the path itself is shown once, in
@@ -247,11 +270,79 @@ func (a *guiApp) dialogPickImage() (string, error) {
 	return paths[0], nil
 }
 
+// authenticateAuth runs the pending write elevated with the password
+// typed into the auth dialog. It runs on the main thread (button handler);
+// the elevated helper itself runs on a goroutine.
+func (a *guiApp) authenticateAuth() {
+	req := a.pendingAuthReq
+	if req == nil {
+		a.authOpen.Set(false)
+		return
+	}
+	a.pendingAuthReq = nil
+	a.authError.Set("")
+	pw := a.authPassword.Peek()
+	a.authPassword.Set("")
+	a.authOpen.Set(false)
+	ctx := ui.Current()
+	go func() {
+		onProg := func(frac float64, phase string) {
+			ctx.Post(func() {
+				a.progress.Set(frac)
+				a.phase.Set(phase)
+				if a.win != nil {
+					a.win.SetProgressBar(mygo.ProgressBar{Value: frac})
+				}
+			})
+		}
+		result, rerr := a.runElevated(*req, pw, onProg)
+		ctx.Post(func() {
+			if rerr != nil && errors.Is(rerr, errAuthFailed) {
+				// Wrong password: reopen the dialog for another
+				// attempt instead of failing the write outright.
+				a.pendingAuthReq = req
+				a.authPassword.Set("")
+				a.authError.Set("Incorrect password — please try again.")
+				a.progress.Set(0)
+				a.phase.Set("Waiting for administrator password…")
+				a.setStatus("Incorrect password — please try again.", 1)
+				if a.win != nil {
+					a.win.SetProgressBar(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
+				}
+				a.authOpen.Set(true)
+				return
+			}
+			a.writing.Set(false)
+			a.clearTaskbarProgress()
+			if rerr != nil {
+				a.progress.Set(0)
+				a.phase.Set("")
+				a.setStatus(rerr.Error(), 1)
+			} else {
+				a.setStatus(result, 2)
+			}
+		})
+	}()
+}
+
+// cancelAuth aborts the pending elevated write (dialog Cancel button, or
+// Escape/outside-click closing the dialog, detected by the auth Watch).
+func (a *guiApp) cancelAuth() {
+	a.pendingAuthReq = nil
+	a.authPassword.Set("")
+	a.authOpen.Set(false)
+	a.writing.Set(false)
+	a.progress.Set(0)
+	a.phase.Set("")
+	a.setStatus("Cancelled — permission denied. notwoe needs administrator rights to write to this device.", 1)
+	a.clearTaskbarProgress()
+}
+
 func (a *guiApp) dialogConfirm(summary string) bool {
 	res, err := mygo.Dialog.Message(mygo.MessageOptions{
 		Parent:             a.win,
 		Type:               mygo.MessageWarning,
-		Message:            "Overwrite the target device?",
+		Message:            "Wipe this drive clean? All data on it will be permanently deleted.",
 		Detail:             summary,
 		Buttons:            []string{"Cancel", "Write"},
 		DestructiveButtons: []int{1},
@@ -329,7 +420,7 @@ func (a *guiApp) view() {
 		default:
 			kindLine = "Non-Windows image — DD mode applies"
 		}
-		sum := imageSummary{text: b.String(), kindLine: kindLine, isWindows: info.Windows.IsWindows, hasBoot: hasBoot}
+		sum := imageSummary{text: b.String(), kindLine: kindLine, isWindows: info.Windows.IsWindows, hasBoot: hasBoot, installSize: info.Windows.InstallImageSz}
 		if info.Windows.IsWindows {
 			if esp, dev, serr := notwoe.SuggestedSizes(src); serr == nil {
 				sum.espDefault = formatSizeInput(esp)
@@ -433,6 +524,7 @@ func (a *guiApp) view() {
 						// content (and this watch) stays alive behind it.
 						ui.Watch(imageAsync.Get, func(sum imageSummary, _ imageSummary) {
 							a.isWindows.Set(sum.isWindows)
+							a.installSize.Set(sum.installSize)
 							a.imageHasBoot.Set(sum.hasBoot)
 							a.imageLoaded.Set(!sum.empty)
 							// Auto-select the mode for the newly loaded
@@ -495,7 +587,11 @@ func (a *guiApp) view() {
 									}
 								}
 							}
-							if choice := a.deviceChoice.Peek(); choice != "" {
+							choice := a.deviceChoice.Peek()
+							if choice == noDevicePlaceholder {
+								choice = ""
+							}
+							if choice != "" {
 								found := false
 								for _, d := range current {
 									if deviceLabel(d) == choice {
@@ -505,11 +601,26 @@ func (a *guiApp) view() {
 								}
 								if !found {
 									a.deviceChoice.Set("")
+									choice = ""
 								}
+							}
+							switch {
+							case len(current) == 0:
+								// No removable device: show the placeholder.
+								if choice == "" {
+									a.deviceChoice.Set(noDevicePlaceholder)
+								}
+							case choice == "" && !a.deviceManual && strings.TrimSpace(a.devicePath.Peek()) == "":
+								// Auto-select the first device (first launch,
+								// or after the previous selection vanished)
+								// until the user picks one themselves.
+								first := current[0]
+								a.deviceChoice.Set(deviceLabel(first))
+								a.devicePath.Set(first.Path)
 							}
 						}, slices.Equal[[]notwoe.DeviceInfo])
 						ui.Column().Style(s.Gap(8)).Children(func() {
-							ui.Select(a.deviceChoice, deviceLabels).Label("Device").Style(s.Width(s.Fill))
+							ui.Select(a.deviceChoice, deviceLabels).Label("Device").Style(s.Width(s.Fill)).OnChange(func() { a.deviceManual = true })
 							ui.Row().Style(formRow).Children(func() {
 								ui.TextInput(a.devicePath).Placeholder("/dev/sdb or disk.img").Label("Device path").Style(s.Grow(1))
 								ui.Button("").Label("Refresh").Tooltip("Refresh device list").OnClick(func() { ui.Refresh(devicesAsync) }).Children(func() {
@@ -533,6 +644,18 @@ func (a *guiApp) view() {
 				}, func() {
 					ui.Column().Style(optionsStyle).Children(func() {
 						ui.Segmented(a.partStyleIdx, "GPT", "MBR").Label("Partition style")
+						ui.Segmented(a.dataFormatIdx, "exFAT", "FAT32").Label("Data format")
+						ui.Text("The ESP is always FAT32 (UEFI requires it); this format is for the data partition holding the image contents.").Style(mutedStyle)
+						ui.Show(func() bool {
+							return a.modeIdx.Get() == 1 && a.dataFormatIdx.Get() == 1 && a.installSize.Get() > 0xFFFFFFFF
+						}, func() {
+							ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+								ui.Icon(iconWarning).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.Danger))
+								ui.Text(func() string {
+									return fmt.Sprintf("FAT32 cannot store files over 4 GiB — the install image is %s. exFAT is required.", notwoe.FormatBytes(a.installSize.Get()))
+								}).Style(s.FontWeight(s.Bold), s.TextColor(s.Palette.Danger)).Role(ui.RoleAlert)
+							})
+						})
 						ui.Row().Style(formRow).Children(func() {
 							ui.TextInput(a.label).Placeholder("from ISO").Label("Label").Style(s.Grow(1))
 							ui.TextInput(a.espSize).Placeholder("auto").Label("ESP size").Style(s.Width(130))
@@ -596,17 +719,47 @@ func (a *guiApp) view() {
 				}).Style(s.NoWrap(true))
 			})
 		})
+
+		// Administrator password dialog (permission failures land here
+		// via authenticateAuth/cancelAuth; Escape/outside-click is
+		// treated as Cancel by the watch below).
+		ui.Watch(a.authOpen.Get, func(open, prev bool) {
+			if prev && !open && a.pendingAuthReq != nil {
+				a.cancelAuth()
+			}
+		})
+		ui.Dialog(a.authOpen, func(panel ui.Element) {
+			panel.Label("Administrator permission needed")
+			panel.Style(s.Width(400))
+			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+				ui.Icon(iconWarning).Style(s.Width(20), s.Height(20), s.TextColor(s.Palette.Danger))
+				ui.Text("Administrator password needed").Style(s.FontWeight(s.Bold), s.TextColor(s.Palette.Danger))
+			})
+			ui.Text(func() string {
+				return fmt.Sprintf("You don't have permission to write to %s. Enter your administrator password — only the writing step runs elevated; notwoe stays open.", a.devicePath.Get())
+			})
+			ui.Show(func() bool { return a.authError.Get() != "" }, func() {
+				ui.Text(a.authError).Style(s.FontWeight(s.Bold), s.TextColor(s.Palette.Danger))
+			})
+			ui.TextInput(a.authPassword).Placeholder("Password").Password(true).OnSubmit(a.authenticateAuth).Label("Administrator password").Focus()
+			ui.Row().Style(s.Gap(8), s.Justify(s.End)).Children(func() {
+				ui.Button("Cancel").OnClick(a.cancelAuth)
+				ui.PrimaryButton("Authenticate & write").OnClick(a.authenticateAuth)
+			})
+		})
 	})
 }
 
 func (a *guiApp) requestFromSignals() (writeRequest, error) {
 	modes := []string{"dd", "windows"}
+	dataFormats := []string{"exfat", "fat32"}
 	styles := []string{"gpt", "mbr"}
 	req := writeRequest{
 		imagePath:      strings.TrimSpace(a.imagePath.Peek()),
 		devicePath:     strings.TrimSpace(a.devicePath.Peek()),
 		mode:           modes[a.modeIdx.Peek()],
 		partitionStyle: styles[a.partStyleIdx.Peek()],
+		dataFormat:     dataFormats[a.dataFormatIdx.Peek()],
 		label:          strings.TrimSpace(a.label.Peek()),
 		verify:         a.verify.Peek(),
 		force:          a.force.Peek(),
@@ -644,13 +797,34 @@ func (a *guiApp) startWrite() {
 		a.win.SetProgressBar(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 	}
 	go func() {
-		prep, err := prepareWrite(req)
-		if err != nil {
+		fail := func(err error) {
+			if isPermissionError(err) {
+				// Ask for the administrator password in our own dialog;
+				// only the write step then runs elevated (see
+				// authenticateAuth/runElevatedHelper). This window
+				// stays open and unprivileged throughout.
+				reqCopy := req
+				ctx.Post(func() {
+					a.pendingAuthReq = &reqCopy
+					a.authPassword.Set("")
+					a.authError.Set("")
+					a.authOpen.Set(true)
+					a.phase.Set("Waiting for administrator password…")
+					a.setStatus("Waiting for administrator password…", 0)
+				})
+				return
+			}
 			ctx.Post(func() {
 				a.writing.Set(false)
+				a.progress.Set(0)
+				a.phase.Set("")
 				a.setStatus(err.Error(), 1)
 				a.clearTaskbarProgress()
 			})
+		}
+		prep, err := prepareWrite(req)
+		if err != nil {
+			fail(err)
 			return
 		}
 		if !a.confirm(prep.summary) {
@@ -675,18 +849,107 @@ func (a *guiApp) startWrite() {
 		})
 		resultText, werr := prep.execute(prog)
 		prog.Finish()
+		if werr != nil {
+			fail(werr)
+			return
+		}
 		ctx.Post(func() {
 			a.writing.Set(false)
 			a.clearTaskbarProgress()
-			if werr != nil {
-				a.progress.Set(0)
-				a.phase.Set("")
-				a.setStatus(werr.Error(), 1)
-			} else {
-				a.setStatus(resultText, 2)
-			}
+			a.setStatus(resultText, 2)
 		})
 	}()
+}
+
+// runElevatedHelper runs the write in an elevated helper process
+// (the write-helper subcommand of this binary, started via pkexec /
+// an administrator prompt / UAC) and streams its progress back through
+// onProgress. The GUI process itself stays unprivileged and open.
+func (a *guiApp) runElevatedHelper(req writeRequest, password string, onProgress func(frac float64, phase string)) (string, error) {
+	reqFile, err := os.CreateTemp("", "notwoe-write-*.json")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(reqFile.Name())
+	data, err := json.Marshal(fromRequest(req))
+	if err != nil {
+		reqFile.Close()
+		return "", err
+	}
+	if _, err := reqFile.Write(data); err != nil {
+		reqFile.Close()
+		return "", err
+	}
+	reqFile.Close()
+
+	progFile, err := os.CreateTemp("", "notwoe-progress-*.jsonl")
+	if err != nil {
+		return "", err
+	}
+	progPath := progFile.Name()
+	progFile.Close()
+	defer os.Remove(progPath)
+
+	wait, waitable, err := startElevatedHelper(reqFile.Name(), progPath, password)
+	if err != nil {
+		return "", fmt.Errorf("starting elevated writer: %w", err)
+	}
+	var doneCh chan error
+	if waitable {
+		doneCh = make(chan error, 1)
+		go func() { doneCh <- wait() }()
+	}
+
+	var offset int64
+	deadline := time.Now().Add(30 * time.Minute)
+	for {
+		// Drain any new progress lines.
+		if f, err := os.Open(progPath); err == nil {
+			if _, err := f.Seek(offset, 0); err == nil {
+				raw, _ := io.ReadAll(f)
+				text := string(raw)
+				if !strings.HasSuffix(text, "\n") {
+					if i := strings.LastIndexByte(text, '\n'); i >= 0 {
+						text = text[:i+1]
+					} else {
+						text = ""
+					}
+				}
+				offset += int64(len(text))
+				for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
+					if line == "" {
+						continue
+					}
+					var pr helperProgress
+					if json.Unmarshal([]byte(line), &pr) != nil {
+						continue
+					}
+					if pr.Finished {
+						f.Close()
+						if pr.Error != "" {
+							return "", fmt.Errorf("%s", pr.Error)
+						}
+						return pr.Result, nil
+					}
+					if onProgress != nil {
+						onProgress(pr.Fraction, pr.Phase)
+					}
+				}
+			}
+			f.Close()
+		}
+		select {
+		case werr := <-doneCh:
+			if werr != nil {
+				return "", werr
+			}
+			return "", fmt.Errorf("elevated writer exited without a result")
+		case <-time.After(100 * time.Millisecond):
+			if time.Now().After(deadline) {
+				return "", fmt.Errorf("timed out waiting for elevated writer")
+			}
+		}
+	}
 }
 
 func (a *guiApp) clearTaskbarProgress() {
@@ -696,6 +959,9 @@ func (a *guiApp) clearTaskbarProgress() {
 }
 
 func main() {
+	if len(os.Args) >= 4 && os.Args[1] == "write-helper" {
+		os.Exit(runWriteHelper(os.Args[2], os.Args[3]))
+	}
 	a := newApp()
 	mygo.App.WhenReady(func() {
 		a.win = mygo.NewWindow(mygo.WindowOptions{
