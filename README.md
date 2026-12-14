@@ -15,7 +15,10 @@
 > active development.** It writes raw disk images and can destroy
 > everything on the target device. Use it at your own risk: always
 > double-check the target device, back up anything precious, and
-> expect breaking changes and bugs between releases.
+> expect breaking changes and bugs between releases. macOS and
+> Windows support has never been tested on a real machine: all
+> development and testing happens on Linux, so treat those
+> platforms as unproven.
 
 The backend (image reading, write modes, FAT32/exFAT/GPT writers) is a
 stdlib-only library; the GUI's only third-party dependency is
