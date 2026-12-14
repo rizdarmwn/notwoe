@@ -41,10 +41,11 @@ func ListDevices() ([]DeviceInfo, error) {
 	}
 	var out []DeviceInfo
 	for _, id := range names {
+		// List the block device, not the raw /dev/r<id> twin: the raw
+		// device is a character device, which every frontend refuses
+		// before writing, and the mount/partition safety checks key
+		// off /dev/diskN naming (diskutil and mount report that form).
 		path := "/dev/" + id
-		if _, err := os.Stat("/dev/r" + id); err == nil {
-			path = "/dev/r" + id
-		}
 		info := DeviceInfo{Name: id, Path: path}
 		if props, err := diskutilInfo(id); err == nil {
 			if v, ok := props["Size"].(int64); ok {

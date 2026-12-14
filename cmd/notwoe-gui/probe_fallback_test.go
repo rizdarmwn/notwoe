@@ -22,10 +22,17 @@ func TestPrepareWritePhysicalDeviceUnprivileged(t *testing.T) {
 	}
 	var dev string
 	for _, d := range devs {
-		if d.Path != "" && d.Size > 0 {
-			dev = d.Path
-			break
+		if d.Path == "" || d.Size <= 0 {
+			continue
 		}
+		// Raw devices (macOS /dev/rdiskN) are character devices that
+		// prepareWrite refuses by design; probe a block device.
+		info, err := os.Stat(d.Path)
+		if err != nil || notwoe.IsCharDeviceInfo(info) {
+			continue
+		}
+		dev = d.Path
+		break
 	}
 	if dev == "" {
 		t.Skip("no listed block device to probe")
