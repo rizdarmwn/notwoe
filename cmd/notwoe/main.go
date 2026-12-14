@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/rizdarmwn/notwoe"
 )
@@ -38,9 +39,18 @@ Write flags:
                         partitioned USB (UEFI).
   --partition-style gpt|mbr
                         Partition table for windows mode (default gpt)
+  --layout standard|single-fat32
+                        Windows mode layout (default standard)
+  --boot-mode uefi|legacy
+                        Boot firmware for windows mode (default uefi;
+                        legacy requires --partition-style mbr)
   --data-format exfat|fat32
                         Data partition format in windows mode (default
                         exfat; fat32 cannot hold files over 4 GiB)
+  --split-part-size <size>
+                        Max install.swm part in single-fat32 layout
+                        (default: FAT32 4 GiB-1)
+  --allow-non-windows   Allow windows mode for a non-Windows image
   --label <text>       Volume label (default: from ISO volume id)
   --esp-size <size>     EFI system partition size e.g. 512MiB (auto by default)
   --esp-cluster-size <size>
@@ -61,12 +71,17 @@ Write flags:
 Examples:
   notwoe list
   notwoe info ubuntu.iso --files
-  notwoe write --image ubuntu.iso --device /dev/sdb --mode dd
-  notwoe write --image Win11.iso --device /dev/sdb --mode windows --yes
+  sudo notwoe write --image ubuntu.iso --device /dev/sdb --mode dd
+  sudo notwoe write --image Win11.iso --device /dev/sdb --mode windows --yes
   notwoe write --image Win11.iso --device disk.img --mode windows --device-size 16GiB
-  notwoe write --image ubuntu.iso --device /dev/sdb --device /dev/sdc --mode dd --yes
+  sudo notwoe write --image ubuntu.iso --device /dev/sdb --device /dev/sdc --mode dd --yes
 
-Run 'notwoe <command> --help' for command flags.
+Physical disks need administrator rights: prefix write, check and repair
+with sudo (Linux/macOS) or use an elevated prompt (Windows). Writing to a
+disk-image file instead (third example) needs no USB drive and no
+administrator rights — a good way to try the flow first.
+
+Run 'notwoe help <command>' or 'notwoe <command> --help' for command flags.
 `
 
 func main() {
@@ -80,6 +95,30 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	switch args[0] {
 	case "help", "-h", "--help":
+		if len(args) > 1 {
+			// `notwoe help write` prints that command's flags: the
+			// discoverable spelling a first-time user reaches for.
+			switch args[1] {
+			case "list", "ls", "devices":
+				return runList([]string{"--help"}, stdout, stderr)
+			case "info":
+				return runInfo([]string{"--help"}, stdout, stderr)
+			case "write":
+				return runWrite([]string{"--help"}, stdin, stdout, stderr)
+			case "check":
+				return runCheck([]string{"--help"}, stdin, stdout, stderr)
+			case "repair":
+				return runRepair([]string{"--help"}, stdin, stdout, stderr)
+			case "check-update", "update-check":
+				return runCheckUpdate([]string{"--help"}, stdout, stderr)
+			case "version", "-v", "--version":
+				fmt.Fprintf(stdout, "notwoe %s\n", notwoe.Version)
+				return 0
+			default:
+				fmt.Fprintf(stderr, "notwoe: unknown command %q\n\n%s", args[1], usageText)
+				return 2
+			}
+		}
 		fmt.Fprint(stdout, usageText)
 		return 0
 	case "version", "-v", "--version":
@@ -98,7 +137,59 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "write":
 		return runWrite(args[1:], stdin, stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "notwoe: unknown command %q\n\n%s", args[0], usageText)
+		if suggestion := suggestCommand(args[0]); suggestion != "" {
+			fmt.Fprintf(stderr, "notwoe: unknown command %q — did you mean %q?\n\n%s", args[0], suggestion, usageText)
+		} else {
+			fmt.Fprintf(stderr, "notwoe: unknown command %q\n\n%s", args[0], usageText)
+		}
 		return 2
 	}
+}
+
+// suggestCommand returns the closest known command to name (edit distance
+// ≤ 2, case-insensitive), or "" when nothing is close. A typo should cost
+// a second, not a full usage wall to re-read.
+func suggestCommand(name string) string {
+	candidates := []string{"list", "info", "write", "check", "repair", "version", "check-update"}
+	lower := strings.ToLower(name)
+	best, bestDist := "", 3 // only distances ≤ 2 qualify
+	for _, c := range candidates {
+		if d := editDistance(lower, c); d < bestDist {
+			best, bestDist = c, d
+		}
+	}
+	return best
+}
+
+// editDistance is the Levenshtein distance between a and b (byte-wise;
+// command names are ASCII).
+func editDistance(a, b string) int {
+	prev := make([]int, len(b)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		cur := make([]int, len(b)+1)
+		cur[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			cur[j] = min3(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+		}
+		prev = cur
+	}
+	return prev[len(b)]
+}
+
+func min3(a, b, c int) int {
+	m := a
+	if b < m {
+		m = b
+	}
+	if c < m {
+		m = c
+	}
+	return m
 }

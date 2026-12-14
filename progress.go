@@ -27,6 +27,14 @@ type ProgressReporter struct {
 	lastNotify time.Time
 	onProgress func(fraction float64, phase string, done, total int64)
 	cancelWhen func() bool
+
+	// Snapshot of the last line actually rendered, so a forced re-render
+	// that would print the identical line (EndPhase immediately followed
+	// by Finish) is suppressed instead of duplicating it in non-TTY logs.
+	rendered      bool
+	renderedPhase string
+	renderedDone  int64
+	renderedTotal int64
 }
 
 func NewProgress(w io.Writer, tty bool, total int64) *ProgressReporter {
@@ -135,9 +143,16 @@ func (p *ProgressReporter) render(force bool) {
 	if !force && p.tty && now.Sub(p.lastRender) < 100*time.Millisecond {
 		return
 	}
+	done := p.overallDone()
+	// A forced render (EndPhase/Finish) must not repeat the exact line
+	// the previous render already produced: on a TTY that is a harmless
+	// redraw, but in a redirected log it is a duplicate final 100% line.
+	if force && p.rendered && p.phaseName == p.renderedPhase && done == p.renderedDone && p.total == p.renderedTotal {
+		return
+	}
 	var pct int
 	if p.total > 0 {
-		pct = min(int(p.overallDone()*100/p.total), 100)
+		pct = min(int(done*100/p.total), 100)
 	}
 	if !p.tty && !force && pct < p.lastPct+5 {
 		return
@@ -147,19 +162,23 @@ func (p *ProgressReporter) render(force bool) {
 	}
 	p.lastRender = now
 	p.lastPct = pct
+	p.rendered = true
+	p.renderedPhase = p.phaseName
+	p.renderedDone = done
+	p.renderedTotal = p.total
 
 	elapsed := now.Sub(p.start).Seconds()
 	speed := float64(0)
 	if elapsed > 0 {
-		speed = float64(p.overallDone()) / elapsed
+		speed = float64(done) / elapsed
 	}
 	eta := ""
-	if speed > 0 && p.total > p.overallDone() {
-		secs := int(float64(p.total-p.overallDone()) / speed)
+	if speed > 0 && p.total > done {
+		secs := int(float64(p.total-done) / speed)
 		eta = " ETA " + formatDuration(time.Duration(secs)*time.Second)
 	}
 	line := fmt.Sprintf("%s: %d%% (%s/%s) at %s/s%s",
-		p.phaseName, pct, FormatBytes(p.overallDone()), FormatBytes(p.total), FormatBytes(int64(speed)), eta)
+		p.phaseName, pct, FormatBytes(done), FormatBytes(p.total), FormatBytes(int64(speed)), eta)
 	if p.tty {
 		bar := progressBar(pct, 24)
 		fmt.Fprintf(p.w, "\r%s %s", bar, line)

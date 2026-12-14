@@ -1159,7 +1159,7 @@ func (a *guiApp) view() {
 						ui.Text(func() string {
 							sum := imageAsync.Get()
 							if sum.empty {
-								return "No image selected."
+								return "No image selected yet — click Browse…, or type or paste the ISO/IMG path above."
 							}
 							return sum.text
 						}).Style(mutedStyle)
@@ -1241,12 +1241,17 @@ func (a *guiApp) view() {
 						}, slices.Equal[[]notwoe.DeviceInfo])
 						ui.Column().Style(s.Gap(8)).Children(func() {
 							bulkBox := ui.Checkbox(a.bulkMode, "Bulk mode — write this image to several devices").Description("Write the same image to every ticked device in one session, confirming once for the whole batch.").Disabled(func() bool { return a.writing.Get() })
-							bulkHint := ui.Text("Tick each device to write to. Untick to remove it.").Style(mutedStyle)
-							bulkBox.DescribedBy(bulkHint)
+							// The ticking hint only makes sense once bulk
+							// mode is on; shown unticked it reads as if the
+							// (hidden) checklist were already waiting.
+							ui.Show(func() bool { return a.bulkMode.Get() }, func() {
+								bulkHint := ui.Text("Tick each device to write to. Untick to remove it.").Style(mutedStyle)
+								bulkBox.DescribedBy(bulkHint)
+							})
 							ui.Show(func() bool { return !a.bulkMode.Get() }, func() {
 								ui.Text("Device").Style(fieldLabelStyle)
 								devSel := ui.Select(a.deviceChoice, deviceLabels).Label("Device").Style(s.Width(s.Fill)).OnChange(func() { a.deviceManual = true }).Description("Removable devices only. The first removable device is selected automatically until you choose one yourself.")
-								devHint := ui.Text("Removable devices only; the first is selected automatically. Plug in a USB drive if none is listed.").Style(mutedStyle)
+								devHint := ui.Text("Removable devices only; the first is selected automatically. Plug in a USB drive if none is listed. Writing to a physical drive asks for your administrator password in this app — notwoe itself never runs as sudo.").Style(mutedStyle)
 								ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
 									pathLabel := ui.Text("Device path").Style(fieldLabelStyle)
 									var devPathInput ui.Element
@@ -1780,14 +1785,34 @@ func (a *guiApp) view() {
 				}
 				return s.Width(w)
 			}))
-			ui.Text("Choosing a write mode").Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
-			ui.Text("Windows mode partitions the drive (an EFI System Partition plus a data partition) so Windows Setup boots from it — use it for Windows installation media. DD mode copies the image byte-for-byte with no partition table — use it for Linux and other hybrid ISOs. The mode is normally picked automatically from the image contents; the warning above the mode control tells you when the selected mode may not boot.")
-			ui.Text("Write vs. repair").Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
-			ui.Text("Write replaces everything on the device. Repair bootloader rewrites only the EFI System Partition from a Windows image and leaves the data partition untouched — use it when a Windows USB no longer boots but its files are fine.")
-			ui.Text("Bulk mode").Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
-			ui.Text("Tick several devices and they are all written in one session: preflighted together, confirmed once, then written one after another. Devices that need administrator rights are covered by a single password prompt. The final summary lists each device as done, failed, cancelled mid-write, or not attempted — a partial batch can be re-run by ticking only the devices that still need the image. Single-device tools (repair, standalone flash check) are unavailable while Bulk mode is on.")
-			ui.Text("Flash check").Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
-			ui.Text("The flash check overwrites the whole device with test patterns and reads them back, to detect bad blocks and fake-capacity drives. It destroys all data on the device; run it on its own button for a standalone check, or tick it inside Advanced options to check before writing.")
+			// The help body scrolls in a bounded area so the Close row
+			// stays reachable on short windows; a dialog taller than
+			// the window would strand it off-screen.
+			ui.ScrollView().Style(s.Dynamic(func() s.Attr {
+				h := size.Get().Height - 240
+				if h < 180 {
+					h = 180
+				}
+				if h > 520 {
+					h = 520
+				}
+				return s.Height(h)
+			})).ScrollbarStyle(ui.ScrollbarStyle{TrackWidth: 8, ThumbWidth: 4}).Children(func() {
+				ui.Column().Style(s.Gap(8), s.PaddingRight(12)).Children(func() {
+					ui.Text("Choosing a write mode").Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
+					ui.Text("Windows mode partitions the drive (an EFI System Partition plus a data partition) so Windows Setup boots from it — use it for Windows installation media. DD mode copies the image byte-for-byte with no partition table — use it for Linux and other hybrid ISOs. The mode is normally picked automatically from the image contents; the warning above the mode control tells you when the selected mode may not boot.")
+					ui.Text("Write vs. repair").Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
+					ui.Text("Write replaces everything on the device. Repair bootloader rewrites only the EFI System Partition from a Windows image and leaves the data partition untouched — use it when a Windows USB no longer boots but its files are fine.")
+					ui.Text("Bulk mode").Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
+					ui.Text("Tick several devices and they are all written in one session: preflighted together, confirmed once, then written one after another. Devices that need administrator rights are covered by a single password prompt. The final summary lists each device as done, failed, cancelled mid-write, or not attempted — a partial batch can be re-run by ticking only the devices that still need the image. Single-device tools (repair, standalone flash check) are unavailable while Bulk mode is on.")
+					ui.Text("Flash check").Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
+					ui.Text("The flash check overwrites the whole device with test patterns and reads them back, to detect bad blocks and fake-capacity drives. It destroys all data on the device; run it on its own button for a standalone check, or tick it inside Advanced options to check before writing.")
+					ui.Text("Administrator password").Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
+					ui.Text("Physical drives need administrator rights: after you confirm the plan, notwoe asks for your password here and elevates only the writing step — never run the app itself with sudo.")
+					ui.Text("First time? Try a disk-image file").Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
+					ui.Text("Type a new name such as disk.img as the device path to write into a file instead — no USB, no password. Safest way to learn the flow.")
+				})
+			})
 			ui.Row().Style(s.Gap(8), s.Justify(s.End)).Children(func() {
 				ui.Button("Close").OnClick(func() { a.helpOpen.Set(false) })
 			})

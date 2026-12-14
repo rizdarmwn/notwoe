@@ -96,8 +96,13 @@ sudo ./notwoe write --image Win11.iso  --device /dev/sdb --mode windows
 ./notwoe list && ./notwoe info Win11.iso --files --json
 ```
 
-Physical disks need admin/root. A summary is printed and typing `YES`
-confirms (or pass `--yes`).
+Physical disks need admin/root: run those commands with `sudo` (without
+it, notwoe now stops before the confirmation prompt and prints the same
+command with `sudo` prefixed). A summary is printed and typing `YES`
+confirms (or pass `--yes`). First time? Write to a disk-image file as in
+the last example above — no USB drive and no `sudo` needed, and the GUI's
+**Help** (**First time? Try a disk-image file**) explains the flow.
+`notwoe help write` (or `notwoe write --help`) lists every write flag.
 
 ## Native UI
 

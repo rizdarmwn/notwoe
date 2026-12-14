@@ -1,11 +1,9 @@
 package main
 
 import (
-	"bufio"
 	"fmt"
 	"io"
 	"os"
-	"strings"
 
 	"github.com/rizdarmwn/notwoe"
 )
@@ -31,8 +29,11 @@ func runRepair(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.BoolVar(&yes, "yes", false, "skip confirmation prompt")
 	fs.BoolVar(&yes, "y", false, "skip confirmation prompt")
 	fs.BoolVar(&skipVerify, "skip-verify", false, "skip SHA-256 read-back verification")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if helpRequested(args) {
+		return printFlagHelp(fs, stdout)
+	}
+	if err := parseFlagSet(fs, args); err != nil {
+		return parseErrCode(err)
 	}
 	if image == "" || device == "" {
 		fmt.Fprintln(stderr, "notwoe: --image and --device are required")
@@ -43,7 +44,7 @@ func runRepair(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if espClusterStr != "" {
 		v, err := notwoe.ParseSize(espClusterStr)
 		if err != nil || v <= 0 {
-			fmt.Fprintf(stderr, "notwoe: invalid --esp-cluster-size %q\n", espClusterStr)
+			fmt.Fprint(stderr, invalidSizeError("--esp-cluster-size", espClusterStr))
 			return 2
 		}
 		espClusterSize = v
@@ -85,6 +86,11 @@ func runRepair(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "notwoe: %v\n", err)
 			return 1
 		}
+		if err := checkPhysicalWritable(device); err != nil {
+			fmt.Fprintf(stderr, "notwoe: cannot open %s for writing: %v\n", device, err)
+			printPermissionHint(stderr, err, "repair", args)
+			return 1
+		}
 	}
 
 	src, err := notwoe.OpenSource(image)
@@ -100,10 +106,7 @@ func runRepair(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, "  WARNING: THE EFI SYSTEM PARTITION ON THE DEVICE WILL BE REWRITTEN. Other partitions are left untouched.")
 	fmt.Fprintf(stdout, "  Verify: %v (SHA-256 read-back)\n", !skipVerify)
 	if !yes {
-		fmt.Fprint(stderr, "Type YES to continue: ")
-		line, _ := bufio.NewReader(stdin).ReadString('\n')
-		if strings.TrimSpace(line) != "YES" {
-			fmt.Fprintln(stderr, "aborted")
+		if !confirmOverwrite(stdin, stderr) {
 			return 1
 		}
 	}
@@ -111,6 +114,7 @@ func runRepair(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	dev, err := notwoe.OpenBlockDevice(device, false)
 	if err != nil {
 		fmt.Fprintf(stderr, "notwoe: %v\n", err)
+		printPermissionHint(stderr, err, "repair", args)
 		return 1
 	}
 	defer dev.Close()

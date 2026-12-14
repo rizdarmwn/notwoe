@@ -1,10 +1,10 @@
 package main
 
 import (
-	"bufio"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/rizdarmwn/notwoe"
@@ -27,10 +27,12 @@ type writeFlags struct {
 	allowNonWindows                                 bool
 	checkFlash                                      bool
 	integrityPasses                                 int
+	origArgs                                        []string // as typed, for the sudo re-run hint
 }
 
 func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var fl writeFlags
+	fl.origArgs = args
 	fs := newFlagSet("write", stderr, writeUsage)
 	fs.StringVar(&fl.image, "image", "", "source ISO/image path")
 	fs.StringVar(&fl.image, "i", "", "source ISO/image path")
@@ -56,8 +58,11 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.BoolVar(&fl.allowNonWindows, "allow-non-windows", false, "windows mode: allow images that are not Windows install media")
 	fs.BoolVar(&fl.checkFlash, "check-flash", false, "run bad-block/flash-integrity check of the whole device before writing (slow, destructive)")
 	fs.IntVar(&fl.integrityPasses, "integrity-passes", 1, "flash integrity check passes (1-8, with --check-flash)")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if helpRequested(args) {
+		return printFlagHelp(fs, stdout)
+	}
+	if err := parseFlagSet(fs, args); err != nil {
+		return parseErrCode(err)
 	}
 	if fl.integrityPasses < 1 || fl.integrityPasses > 8 {
 		fmt.Fprintf(stderr, "notwoe: invalid --integrity-passes %d (want 1-8)\n", fl.integrityPasses)
@@ -77,7 +82,7 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if fl.espSizeStr != "" {
 		v, err := notwoe.ParseSize(fl.espSizeStr)
 		if err != nil || v <= 0 {
-			fmt.Fprintf(stderr, "notwoe: invalid --esp-size %q\n", fl.espSizeStr)
+			fmt.Fprint(stderr, invalidSizeError("--esp-size", fl.espSizeStr))
 			return 2
 		}
 		espSize = v
@@ -86,7 +91,7 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if fl.espClusterStr != "" {
 		v, err := notwoe.ParseSize(fl.espClusterStr)
 		if err != nil || v <= 0 {
-			fmt.Fprintf(stderr, "notwoe: invalid --esp-cluster-size %q\n", fl.espClusterStr)
+			fmt.Fprint(stderr, invalidSizeError("--esp-cluster-size", fl.espClusterStr))
 			return 2
 		}
 		espClusterSize = v
@@ -94,7 +99,7 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if fl.dataClusterStr != "" {
 		v, err := notwoe.ParseSize(fl.dataClusterStr)
 		if err != nil || v <= 0 {
-			fmt.Fprintf(stderr, "notwoe: invalid --data-cluster-size %q\n", fl.dataClusterStr)
+			fmt.Fprint(stderr, invalidSizeError("--data-cluster-size", fl.dataClusterStr))
 			return 2
 		}
 		dataClusterSize = v
@@ -102,7 +107,7 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if fl.deviceSizeStr != "" {
 		v, err := notwoe.ParseSize(fl.deviceSizeStr)
 		if err != nil || v <= 0 {
-			fmt.Fprintf(stderr, "notwoe: invalid --device-size %q\n", fl.deviceSizeStr)
+			fmt.Fprint(stderr, invalidSizeError("--device-size", fl.deviceSizeStr))
 			return 2
 		}
 		deviceSizeFlag = v
@@ -111,7 +116,7 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if fl.splitPartSizeStr != "" {
 		v, err := notwoe.ParseSize(fl.splitPartSizeStr)
 		if err != nil || v <= 0 {
-			fmt.Fprintf(stderr, "notwoe: invalid --split-part-size %q\n", fl.splitPartSizeStr)
+			fmt.Fprint(stderr, invalidSizeError("--split-part-size", fl.splitPartSizeStr))
 			return 2
 		}
 		splitPartSize = v
@@ -155,10 +160,7 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	if !fl.yes {
 		fmt.Fprintln(stdout, "  WARNING: all data on every listed device will be overwritten.")
-		fmt.Fprint(stderr, "Type YES to continue: ")
-		line, _ := bufio.NewReader(stdin).ReadString('\n')
-		if strings.TrimSpace(line) != "YES" {
-			fmt.Fprintln(stderr, "aborted")
+		if !confirmOverwrite(stdin, stderr) {
 			return 1
 		}
 	}
@@ -177,6 +179,22 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	}
 	return 1
+}
+
+// checkNewFileParent verifies a new disk-image file can be created in its
+// parent folder, before any confirmation prompt. Creating and removing a
+// probe file is the portable writability test (permission bits lie under
+// ACLs, ownership and mount flags).
+func checkNewFileParent(path string) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".notwoe-probe-*")
+	if err != nil {
+		return fmt.Errorf("notwoe: cannot create device file %s: %v (choose a path in an existing, writable folder)", path, err)
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return nil
 }
 
 // deviceList collects repeated --device flags for bulk writes.
@@ -238,6 +256,15 @@ func runWriteOne(fl writeFlags, sz parsedSizes, stdin io.Reader, stdout, stderr 
 		fmt.Fprintf(stderr, "notwoe: image and device are the same file (%s) — refusing", fl.device)
 		return 1
 	}
+	if !targetExists {
+		// Fail before the confirmation prompt (not after the user typed
+		// YES) when the new disk-image file cannot even be created:
+		// a missing or unwritable parent folder is the usual cause.
+		if err := checkNewFileParent(fl.device); err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+	}
 	var prelimSize int64
 	if targetExists {
 		if isRegular {
@@ -246,6 +273,7 @@ func runWriteOne(fl writeFlags, sz parsedSizes, stdin io.Reader, stdout, stderr 
 			sz, err := notwoe.ProbeDeviceSize(fl.device)
 			if err != nil {
 				fmt.Fprintf(stderr, "notwoe: cannot determine size of %s: %v\n", fl.device, err)
+				printPermissionHint(stderr, err, "write", fl.origArgs)
 				return 1
 			}
 			prelimSize = sz
@@ -390,6 +418,11 @@ func runWriteOne(fl writeFlags, sz parsedSizes, stdin io.Reader, stdout, stderr 
 			fmt.Fprintf(stderr, "notwoe: %v\n", err)
 			return 1
 		}
+		if err := checkPhysicalWritable(fl.device); err != nil {
+			fmt.Fprintf(stderr, "notwoe: cannot open %s for writing: %v\n", fl.device, err)
+			printPermissionHint(stderr, err, "write", fl.origArgs)
+			return 1
+		}
 	}
 
 	if phase != phaseWrite {
@@ -427,10 +460,7 @@ func runWriteOne(fl writeFlags, sz parsedSizes, stdin io.Reader, stdout, stderr 
 		return 0
 	}
 	if !fl.yes && !skipConfirm {
-		fmt.Fprint(stderr, "Type YES to continue: ")
-		line, _ := bufio.NewReader(stdin).ReadString('\n')
-		if strings.TrimSpace(line) != "YES" {
-			fmt.Fprintln(stderr, "aborted")
+		if !confirmOverwrite(stdin, stderr) {
 			return 1
 		}
 	}
@@ -439,6 +469,7 @@ func runWriteOne(fl writeFlags, sz parsedSizes, stdin io.Reader, stdout, stderr 
 	dev, err := notwoe.OpenBlockDevice(fl.device, !targetExists)
 	if err != nil {
 		fmt.Fprintf(stderr, "notwoe: %v\n", err)
+		printPermissionHint(stderr, err, "write", fl.origArgs)
 		return 1
 	}
 	defer dev.Close()

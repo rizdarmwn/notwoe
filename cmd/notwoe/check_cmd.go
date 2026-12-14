@@ -1,11 +1,9 @@
 package main
 
 import (
-	"bufio"
 	"fmt"
 	"io"
 	"os"
-	"strings"
 
 	"github.com/rizdarmwn/notwoe"
 )
@@ -28,8 +26,11 @@ func runCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.BoolVar(&forceSystem, "force-system-disk", false, "allow checking the disk containing '/'")
 	fs.BoolVar(&yes, "yes", false, "skip confirmation prompt")
 	fs.BoolVar(&yes, "y", false, "skip confirmation prompt")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if helpRequested(args) {
+		return printFlagHelp(fs, stdout)
+	}
+	if err := parseFlagSet(fs, args); err != nil {
+		return parseErrCode(err)
 	}
 	if device == "" {
 		fmt.Fprintln(stderr, "notwoe: --device is required")
@@ -67,9 +68,15 @@ func runCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		sz, err := notwoe.ProbeDeviceSize(device)
 		if err != nil {
 			fmt.Fprintf(stderr, "notwoe: cannot determine size of %s: %v\n", device, err)
+			printPermissionHint(stderr, err, "check", args)
 			return 1
 		}
 		size = sz
+		if err := checkPhysicalWritable(device); err != nil {
+			fmt.Fprintf(stderr, "notwoe: cannot open %s for writing: %v\n", device, err)
+			printPermissionHint(stderr, err, "check", args)
+			return 1
+		}
 	}
 	if size <= 0 {
 		fmt.Fprintf(stderr, "notwoe: device %s has size %d\n", device, size)
@@ -81,10 +88,7 @@ func runCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "  Passes: %d\n", passes)
 	fmt.Fprintln(stdout, "  WARNING: THIS OVERWRITES THE ENTIRE DEVICE WITH TEST PATTERNS.")
 	if !yes {
-		fmt.Fprint(stderr, "Type YES to continue: ")
-		line, _ := bufio.NewReader(stdin).ReadString('\n')
-		if strings.TrimSpace(line) != "YES" {
-			fmt.Fprintln(stderr, "aborted")
+		if !confirmOverwrite(stdin, stderr) {
 			return 1
 		}
 	}
@@ -92,6 +96,7 @@ func runCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	dev, err := notwoe.OpenBlockDevice(device, false)
 	if err != nil {
 		fmt.Fprintf(stderr, "notwoe: %v\n", err)
+		printPermissionHint(stderr, err, "check", args)
 		return 1
 	}
 	defer dev.Close()

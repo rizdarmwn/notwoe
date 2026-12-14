@@ -1,8 +1,10 @@
 package notwoe
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,9 +66,16 @@ func OpenBlockDevice(devPath string, create bool) (*BlockDevice, error) {
 	if created {
 		flags |= os.O_CREATE
 	}
+	// Only a physical (block) target can fail for lack of administrator
+	// rights; naming that cause for a regular file in an unwritable
+	// folder sends the user chasing sudo when the fix is a different path.
+	physical := info != nil && !info.Mode().IsRegular()
 	f, err := os.OpenFile(devPath, flags, 0o644)
 	if err != nil {
-		return nil, fmt.Errorf("opening %s: %w (writing to a physical disk usually requires administrator/root privileges)", devPath, err)
+		if physical {
+			return nil, fmt.Errorf("opening %s: %w (writing to a physical disk usually requires administrator/root privileges — re-run with sudo on Linux/macOS, or from an elevated prompt on Windows)", devPath, err)
+		}
+		return nil, fmt.Errorf("opening %s: %w", devPath, err)
 	}
 	if created {
 		info, err = f.Stat()
@@ -206,11 +215,35 @@ func CheckDeviceSafety(devPath string, isRegular bool, force, forceSystem bool) 
 	return nil
 }
 
+// listedDeviceSize returns the size of path as reported by the
+// unprivileged device listing (size > 0), if listed.
+func listedDeviceSize(devs []DeviceInfo, path string) (int64, bool) {
+	for _, d := range devs {
+		if d.Path == path && d.Size > 0 {
+			return d.Size, true
+		}
+	}
+	return 0, false
+}
+
 // ProbeDeviceSize opens a device read-only to determine its size without
-// requiring write access yet.
+// requiring write access yet. When the open is refused for lack of
+// permission (the normal case for an unprivileged user facing a physical
+// disk), it falls back to the size from the unprivileged device listing
+// (/sys/block, diskutil, Get-Disk): preflight and the confirmation
+// summary can then proceed, and the permission failure surfaces only at
+// the actual write — where the GUI offers its administrator-password
+// dialog after the user has seen and confirmed the plan.
 func ProbeDeviceSize(devPath string) (int64, error) {
 	f, err := os.OpenFile(devPath, os.O_RDONLY, 0)
 	if err != nil {
+		if errors.Is(err, fs.ErrPermission) {
+			if devs, lerr := ListDevices(); lerr == nil {
+				if size, ok := listedDeviceSize(devs, devPath); ok {
+					return size, nil
+				}
+			}
+		}
 		return 0, err
 	}
 	defer f.Close()
