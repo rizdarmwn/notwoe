@@ -73,7 +73,7 @@ func OpenBlockDevice(devPath string, create bool) (*BlockDevice, error) {
 	f, err := os.OpenFile(devPath, flags, 0o644)
 	if err != nil {
 		if physical {
-			return nil, fmt.Errorf("opening %s: %w (writing to a physical disk usually requires administrator/root privileges — re-run with sudo on Linux/macOS, or from an elevated prompt on Windows)", devPath, err)
+			return nil, fmt.Errorf("opening %s: %w (writing to a physical disk usually requires administrator or root privileges; re-run with sudo on Linux/macOS, or from an elevated prompt on Windows)", devPath, err)
 		}
 		return nil, fmt.Errorf("opening %s: %w", devPath, err)
 	}
@@ -203,14 +203,14 @@ func CheckDeviceSafety(devPath string, isRegular bool, force, forceSystem bool) 
 		return nil
 	}
 	if mountContainsRoot(affecting) && !forceSystem {
-		return fmt.Errorf("%s contains the root filesystem (%s) — refusing to overwrite the system disk (pass --force-system-disk only if you really mean it)", devPath, affecting[0].Source)
+		return fmt.Errorf("%s contains the root filesystem (%s): refusing to overwrite the system disk (pass --force-system-disk only if you really mean it)", devPath, affecting[0].Source)
 	}
 	if !force {
 		var targets []string
 		for _, m := range affecting {
 			targets = append(targets, fmt.Sprintf("%s on %s", m.Source, m.Target))
 		}
-		return fmt.Errorf("%s has mounted partitions (%s) — unmount it first or pass --force", devPath, strings.Join(targets, ", "))
+		return fmt.Errorf("%s has mounted partitions (%s): unmount it first or pass --force", devPath, strings.Join(targets, ", "))
 	}
 	return nil
 }

@@ -96,11 +96,11 @@ func newTestApp(devicePath string, deviceSize int64, confirmSummary *string) *gu
 	fake := notwoe.DeviceInfo{Name: "fake0", Path: devicePath, Size: deviceSize, Removable: true, Model: "FakeDisk"}
 	a.listDevices = func() ([]notwoe.DeviceInfo, error) { return []notwoe.DeviceInfo{fake}, nil }
 	a.pickImage = func() (string, error) { return "", nil }
-	a.confirm = func(kind, summary string) bool {
+	a.confirm = func(_ *ui.Context, kind, summary string, _ bool) (string, bool) {
 		if confirmSummary != nil {
 			*confirmSummary = summary
 		}
-		return true
+		return "", true
 	}
 	return a
 }
@@ -146,8 +146,8 @@ func TestWarningFor(t *testing.T) {
 		if !strings.Contains(got, c.wantSubstr) {
 			t.Errorf("%s: got %q want substring %q", c.name, got, c.wantSubstr)
 		}
-		if !strings.Contains(got, "byte-for-byte") && c.modeIdx == 0 {
-			t.Errorf("%s: DD warnings should mention byte-for-byte copy: %q", c.name, got)
+		if !strings.Contains(got, "byte for byte") && c.modeIdx == 0 {
+			t.Errorf("%s: DD warnings should mention byte for byte copy: %q", c.name, got)
 		}
 	}
 }
@@ -422,7 +422,7 @@ func TestDeviceListAutoUpdates(t *testing.T) {
 
 	a := newApp()
 	a.listDevices = func() ([]notwoe.DeviceInfo, error) { return devs, nil }
-	a.confirm = func(string, string) bool { return true }
+	a.confirm = func(*ui.Context, string, string, bool) (string, bool) { return "", true }
 	a.pickImage = func() (string, error) { return "", nil }
 	tt := ui.NewTester(a.view, 760, 720)
 
@@ -726,7 +726,7 @@ func TestViewAuthCancelAndEscape(t *testing.T) {
 		t.Fatalf("click cancel: %v (texts=%q)", err, tt.Texts())
 	}
 	waitFor(t, tt, "cancelled via button", func() bool {
-		return !a.writing.Peek() && a.statusKind.Peek() == 0 && strings.Contains(a.status.Peek(), "Cancelled — nothing was written")
+		return !a.writing.Peek() && a.statusKind.Peek() == 0 && strings.Contains(a.status.Peek(), "Cancelled. Nothing was written")
 	})
 	if calls.Load() != 0 {
 		t.Errorf("elevated writer called %d times after Cancel, want 0", calls.Load())
@@ -739,7 +739,7 @@ func TestViewAuthCancelAndEscape(t *testing.T) {
 	waitFor(t, tt, "password dialog reopened", func() bool { return a.authOpen.Peek() })
 	tt.Key(0, ui.KeyEscape)
 	waitFor(t, tt, "cancelled via Escape", func() bool {
-		return !a.authOpen.Peek() && !a.writing.Peek() && a.statusKind.Peek() == 0 && strings.Contains(a.status.Peek(), "nothing was written")
+		return !a.authOpen.Peek() && !a.writing.Peek() && a.statusKind.Peek() == 0 && strings.Contains(a.status.Peek(), "Nothing was written")
 	})
 	if calls.Load() != 0 {
 		t.Errorf("elevated writer called %d times after Escape, want 0", calls.Load())
@@ -933,7 +933,7 @@ func TestViewAutoSelectsFirstRemovableDevice(t *testing.T) {
 	a.listDevices = func() ([]notwoe.DeviceInfo, error) {
 		return []notwoe.DeviceInfo{internal, usb1, usb2}, nil
 	}
-	a.confirm = func(string, string) bool { return true }
+	a.confirm = func(*ui.Context, string, string, bool) (string, bool) { return "", true }
 	a.pickImage = func() (string, error) { return "", nil }
 	tt := ui.NewTester(a.view, 760, 720)
 
@@ -957,7 +957,7 @@ func TestViewNoDevicesPlaceholderAndManualPath(t *testing.T) {
 	a.listDevices = func() ([]notwoe.DeviceInfo, error) {
 		return []notwoe.DeviceInfo{{Path: "/dev/sda", Size: 512 << 30, Removable: false, Model: "InternalSSD"}}, nil
 	}
-	a.confirm = func(string, string) bool { return true }
+	a.confirm = func(*ui.Context, string, string, bool) (string, bool) { return "", true }
 	a.pickImage = func() (string, error) { return "", nil }
 	tt := ui.NewTester(a.view, 760, 720)
 
@@ -1313,8 +1313,8 @@ func TestViewModeControlsAccessible(t *testing.T) {
 	}
 	// The write-mode group explains the automatic selection.
 	if info, ok := tt.AccessByRole(ui.RoleRadioGroup, "Write mode"); ok {
-		if !strings.Contains(info.Description, "byte-for-byte") {
-			t.Errorf("write mode description=%q, want byte-for-byte explanation", info.Description)
+		if !strings.Contains(info.Description, "byte for byte") {
+			t.Errorf("write mode description=%q, want byte for byte explanation", info.Description)
 		}
 	}
 	// Inputs: names come from their visible labels; descriptions spell out
@@ -1322,7 +1322,7 @@ func TestViewModeControlsAccessible(t *testing.T) {
 	fields := map[string]string{
 		"Volume label":      "ISO's volume ID",
 		"ESP size":          "automatic recommendation",
-		"Device size":       "disk-image file",
+		"Device size":       "disk image file",
 		"ESP cluster size":  "automatic recommended",
 		"Data cluster size": "automatic recommended",
 	}
@@ -1862,11 +1862,11 @@ func TestSuccessLead(t *testing.T) {
 	}{
 		{"windows verified", "Done. Wrote Windows image to /dev/sdb (gpt).\nVerification: SHA-256 read-back OK", "verified by SHA-256"},
 		{"windows unverified", "Done. Wrote Windows image to /dev/sdb (gpt).", "verification was off"},
-		{"dd verified", "Done. Wrote 1 GiB to /dev/sdb (DD mode).\nDevice SHA-256: abc (verified)", "byte-for-byte and verified"},
+		{"dd verified", "Done. Wrote 1 GiB to /dev/sdb (DD mode).\nDevice SHA-256: abc (verified)", "byte for byte and verified"},
 		{"dd unverified", "Done. Wrote 1 GiB to /dev/sdb (DD mode).", "verification was off"},
 		{"repair verified", "Bootloader repaired: rewrote the ESP.\nVerification: SHA-256 read-back OK", "rewritten and verified"},
 		{"repair unverified", "Bootloader repaired: rewrote the ESP.", "was rewritten"},
-		{"flash ok", "Flash integrity check OK: 16 GiB checked in 1 pass(es), no bad blocks found", "no bad blocks were found"},
+		{"flash ok", "Flash integrity check OK: 16 GiB checked in 1 pass(es), no bad blocks found", "No bad blocks were found"},
 	}
 	for _, c := range cases {
 		if got := successLead(c.result); !strings.Contains(got, c.want) {
@@ -1938,7 +1938,7 @@ func TestViewSuccessPanelCopyResult(t *testing.T) {
 		t.Fatalf("click write: %v (texts=%q)", err, tt.Texts())
 	}
 	waitFor(t, tt, "success panel with verified lead", func() bool {
-		return a.statusKind.Peek() == 2 && tt.HasText("Done — written and verified by SHA-256 read-back. Bootable Windows media.")
+		return a.statusKind.Peek() == 2 && tt.HasText("Done. Written and verified by SHA-256 read-back. Bootable Windows media.")
 	})
 	if err := tt.Click("Copy result"); err != nil {
 		t.Fatalf("click copy result: %v (texts=%q)", err, tt.Texts())
@@ -2109,7 +2109,7 @@ func TestViewBulkModeRemoveAndReadd(t *testing.T) {
 	waitFor(t, tt, "DD auto + device staged", func() bool {
 		return tt.HasText("Automatic: DD mode") && a.devicePath.Peek() == devicePath
 	})
-	if err := tt.Click("Bulk mode — write this image to several devices"); err != nil {
+	if err := tt.Click("Bulk mode: write this image to several devices"); err != nil {
 		t.Fatalf("enable bulk mode: %v (texts=%q)", err, tt.Texts())
 	}
 	// The "Partition layout" subheading belongs to Windows mode only:
@@ -2153,9 +2153,11 @@ func TestViewBulkModeWrite(t *testing.T) {
 	a.listDevices = func() ([]notwoe.DeviceInfo, error) { return []notwoe.DeviceInfo{fakeA, fakeB}, nil }
 	a.pickImage = func() (string, error) { return "", nil }
 	var confirmKind, confirmSummary string
-	a.confirm = func(kind, summary string) bool {
+	var confirmNeedsPw bool
+	a.confirm = func(_ *ui.Context, kind, summary string, needsPw bool) (string, bool) {
 		confirmKind, confirmSummary = kind, summary
-		return true
+		confirmNeedsPw = needsPw
+		return "", true
 	}
 	tt := ui.NewTester(a.view, 760, 720)
 
@@ -2166,7 +2168,7 @@ func TestViewBulkModeWrite(t *testing.T) {
 	waitFor(t, tt, "DD auto + first device staged", func() bool {
 		return tt.HasText("Automatic: DD mode") && a.devicePath.Peek() == devA
 	})
-	if err := tt.Click("Bulk mode — write this image to several devices"); err != nil {
+	if err := tt.Click("Bulk mode: write this image to several devices"); err != nil {
 		t.Fatalf("enable bulk mode: %v (texts=%q)", err, tt.Texts())
 	}
 	// Tick both devices directly in the checklist.
@@ -2183,6 +2185,9 @@ func TestViewBulkModeWrite(t *testing.T) {
 	})
 	if confirmKind != "bulk" || !strings.Contains(confirmSummary, devA) || !strings.Contains(confirmSummary, devB) {
 		t.Errorf("bulk confirm kind=%q summary missing a device:\n%s", confirmKind, confirmSummary)
+	}
+	if confirmNeedsPw {
+		t.Errorf("regular disk image files must not ask for a password in the warning dialog")
 	}
 	for _, dev := range []string{devA, devB} {
 		got, err := os.ReadFile(dev)
@@ -2226,7 +2231,7 @@ func TestViewBulkModeElevated(t *testing.T) {
 	fakeB := notwoe.DeviceInfo{Path: devB, Size: 16 << 20, Removable: true, Model: "StickB"}
 	a.listDevices = func() ([]notwoe.DeviceInfo, error) { return []notwoe.DeviceInfo{fakeA, fakeB}, nil }
 	a.pickImage = func() (string, error) { return "", nil }
-	a.confirm = func(string, string) bool { return true }
+	a.confirm = func(*ui.Context, string, string, bool) (string, bool) { return "", true }
 	var mu sync.Mutex
 	var elevatedPaths []string
 	a.runElevated = func(req writeRequest, password string, onProgress func(frac float64, phase string)) (string, error) {
@@ -2249,7 +2254,7 @@ func TestViewBulkModeElevated(t *testing.T) {
 	waitFor(t, tt, "DD auto + first device staged", func() bool {
 		return tt.HasText("Automatic: DD mode") && a.devicePath.Peek() == devA
 	})
-	if err := tt.Click("Bulk mode — write this image to several devices"); err != nil {
+	if err := tt.Click("Bulk mode: write this image to several devices"); err != nil {
 		t.Fatalf("enable bulk mode: %v (texts=%q)", err, tt.Texts())
 	}
 	scrollClick(t, tt, devA)
@@ -2330,7 +2335,7 @@ func TestViewBulkAuthEscapeCancelsBatch(t *testing.T) {
 	fakeB := notwoe.DeviceInfo{Path: devB, Size: 16 << 20, Removable: true, Model: "StickB"}
 	a.listDevices = func() ([]notwoe.DeviceInfo, error) { return []notwoe.DeviceInfo{fakeA, fakeB}, nil }
 	a.pickImage = func() (string, error) { return "", nil }
-	a.confirm = func(string, string) bool { return true }
+	a.confirm = func(*ui.Context, string, string, bool) (string, bool) { return "", true }
 	a.runElevated = func(writeRequest, string, func(float64, string)) (string, error) {
 		return "", fmt.Errorf("elevated writer must not run after Escape")
 	}
@@ -2342,7 +2347,7 @@ func TestViewBulkAuthEscapeCancelsBatch(t *testing.T) {
 	waitFor(t, tt, "DD auto + first device staged", func() bool {
 		return tt.HasText("Automatic: DD mode") && a.devicePath.Peek() == devA
 	})
-	if err := tt.Click("Bulk mode — write this image to several devices"); err != nil {
+	if err := tt.Click("Bulk mode: write this image to several devices"); err != nil {
 		t.Fatalf("enable bulk mode: %v (texts=%q)", err, tt.Texts())
 	}
 	scrollClick(t, tt, devA)
@@ -2388,7 +2393,7 @@ func TestViewBulkPreflightAbortsAll(t *testing.T) {
 	waitFor(t, tt, "DD auto + device staged", func() bool {
 		return tt.HasText("Automatic: DD mode") && a.devicePath.Peek() == devGood
 	})
-	if err := tt.Click("Bulk mode — write this image to several devices"); err != nil {
+	if err := tt.Click("Bulk mode: write this image to several devices"); err != nil {
 		t.Fatalf("enable bulk mode: %v (texts=%q)", err, tt.Texts())
 	}
 	// Single-device tools are disabled in bulk mode, with a note.
@@ -2400,7 +2405,7 @@ func TestViewBulkPreflightAbortsAll(t *testing.T) {
 	}
 	scrollClick(t, tt, devGood)
 	// Add the undersized file via the manual disk-image row.
-	scrollClick(t, tt, "Disk-image file path")
+	scrollClick(t, tt, "Disk image file path")
 	tt.Type(devSmall)
 	scrollClick(t, tt, "Add device")
 	waitFor(t, tt, "two targets", func() bool { return len(a.bulkTargets.Peek()) == 2 })

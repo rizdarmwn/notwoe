@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"runtime"
 	"strings"
 
 	"github.com/rizdarmwn/notwoe"
@@ -44,7 +45,7 @@ func wrapPermission(path string, err error) error {
 // deviceDisplayName renders a target for confirm summaries: the
 // device's model, size and serial (looked up in the device list) plus
 // its path, so a physical target is recognisable as a specific drive,
-// not just /dev/sdX. Paths with no listed device (disk-image files)
+// not just /dev/sdX. Paths with no listed device (disk image files)
 // render as themselves.
 func deviceDisplayName(path string) string {
 	if devs, err := notwoe.ListDevices(); err == nil {
@@ -62,6 +63,30 @@ func isPermissionError(err error) bool {
 	return errors.As(err, &pe)
 }
 
+// elevationPasswordNeeded reports whether writing straight to path will
+// need administrator rights, so the confirmation warning can collect the
+// password in the same dialog instead of asking again afterwards. It
+// only predicts the common case conservatively: a physical block device
+// that cannot be opened for writing as the current user. Disk image
+// files, writable devices, root, and Windows (UAC at launch time) never
+// need a password field here; an unexpected permission failure during
+// the write still falls back to the separate password dialog.
+func elevationPasswordNeeded(path string) bool {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		return false
+	}
+	info, err := os.Stat(path)
+	if err != nil || !notwoe.IsBlockDeviceInfo(info) {
+		return false
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return errors.Is(err, fs.ErrPermission)
+	}
+	_ = f.Close()
+	return false
+}
+
 type writeRequest struct {
 	imagePath       string
 	devicePath      string
@@ -75,7 +100,7 @@ type writeRequest struct {
 	espClusterSize  int64
 	dataClusterSize int64
 	splitPartSize   int64 // single-fat32 WIM part cap; 0 = FAT32 max
-	deviceSize      int64 // for a new/empty disk-image file
+	deviceSize      int64 // for a new/empty disk image file
 	force           bool
 	forceSystem     bool
 	verify          bool
@@ -134,7 +159,7 @@ func prepareRepair(req writeRequest) (*preparedRepair, error) {
 		return nil, fmt.Errorf("device %s is not a regular file or block device", req.devicePath)
 	}
 	if notwoe.SamePathFile(req.imagePath, req.devicePath) {
-		return nil, fmt.Errorf("image and device are the same file (%s) — refusing", req.devicePath)
+		return nil, fmt.Errorf("image and device are the same file (%s): refusing", req.devicePath)
 	}
 	src, err := notwoe.OpenSource(req.imagePath)
 	if err != nil {
@@ -291,7 +316,7 @@ func prepareWrite(req writeRequest) (*preparedWrite, error) {
 		return nil, fmt.Errorf("device %s is not a regular file or block device", req.devicePath)
 	}
 	if targetExists && notwoe.SamePathFile(req.imagePath, req.devicePath) {
-		return nil, fmt.Errorf("image and device are the same file (%s) — refusing", req.devicePath)
+		return nil, fmt.Errorf("image and device are the same file (%s): refusing", req.devicePath)
 	}
 	var prelimSize int64
 	if targetExists {
@@ -482,7 +507,7 @@ func (p *preparedWrite) buildSummary(imageSize int64) string {
 	return b.String()
 }
 
-// execute opens the target (creating/resizing a disk-image file if the
+// execute opens the target (creating/resizing a disk image file if the
 // plan says so) and performs the write. It closes the prepared source.
 func (p *preparedWrite) execute(prog *notwoe.ProgressReporter) (string, error) {
 	defer p.close()

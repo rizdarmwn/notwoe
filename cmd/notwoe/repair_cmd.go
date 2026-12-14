@@ -19,8 +19,8 @@ func runRepair(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newFlagSet("repair", stderr, repairUsage)
 	fs.StringVar(&image, "image", "", "source ISO/UDF image path")
 	fs.StringVar(&image, "i", "", "source ISO/UDF image path")
-	fs.StringVar(&device, "device", "", "target block device or disk-image file")
-	fs.StringVar(&device, "d", "", "target block device or disk-image file")
+	fs.StringVar(&device, "device", "", "target block device or disk image file")
+	fs.StringVar(&device, "d", "", "target block device or disk image file")
 	fs.StringVar(&label, "label", "", "ESP volume label (default: existing partition name or ISO volume id)")
 	fs.StringVar(&espClusterStr, "esp-cluster-size", "", "ESP FAT32 cluster size, e.g. 4KiB (auto by default)")
 	fs.StringVar(&bootMode, "boot-mode", "", "uefi|legacy (default: auto-detect from the partition table)")
@@ -78,7 +78,7 @@ func runRepair(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if notwoe.SamePathFile(image, device) {
-		fmt.Fprintf(stderr, "notwoe: image and device are the same file (%s) — refusing\n", device)
+		fmt.Fprintf(stderr, "notwoe: image and device are the same file (%s): refusing\n", device)
 		return 1
 	}
 	if isBlock {

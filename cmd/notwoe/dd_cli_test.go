@@ -69,7 +69,7 @@ func TestWriteCLIBulkRepeatedDevice(t *testing.T) {
 	if !strings.Contains(stdout.String(), "Bulk write: 2 of 2 devices succeeded") {
 		t.Errorf("bulk summary missing:\n%s", stdout.String())
 	}
-	if !strings.Contains(stdout.String(), "✓ "+dev1+" — done") || !strings.Contains(stdout.String(), "✓ "+dev2+" — done") {
+	if !strings.Contains(stdout.String(), "✓ "+dev1+": done") || !strings.Contains(stdout.String(), "✓ "+dev2+": done") {
 		t.Errorf("per-device done lines missing:\n%s", stdout.String())
 	}
 	for _, dev := range []string{dev1, dev2} {

@@ -60,7 +60,7 @@ func (r IntegrityResult) Summary() string {
 		b := r.BadRanges[0]
 		first = fmt.Sprintf("offset %s, %s", FormatBytes(b.Offset), b.Reason)
 	}
-	return fmt.Sprintf("Flash integrity check FAILED: %d bad block range(s) covering %s (first at %s) — %s should not be trusted", r.BadRangeCount, FormatBytes(r.BadBytes), first, r.DevicePath)
+	return fmt.Sprintf("Flash integrity check FAILED: %d bad block range(s) covering %s (first at %s). %s should not be trusted", r.BadRangeCount, FormatBytes(r.BadBytes), first, r.DevicePath)
 }
 
 type integrityRW interface {

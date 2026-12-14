@@ -19,8 +19,8 @@ func runCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var passes int
 	var force, forceSystem, yes bool
 	fs := newFlagSet("check", stderr, checkUsage)
-	fs.StringVar(&device, "device", "", "block device or disk-image file to check")
-	fs.StringVar(&device, "d", "", "block device or disk-image file to check")
+	fs.StringVar(&device, "device", "", "block device or disk image file to check")
+	fs.StringVar(&device, "d", "", "block device or disk image file to check")
 	fs.IntVar(&passes, "passes", 1, "write/read-back passes (1-8)")
 	fs.BoolVar(&force, "force", false, "allow checking a mounted device")
 	fs.BoolVar(&forceSystem, "force-system-disk", false, "allow checking the disk containing '/'")

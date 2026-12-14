@@ -169,9 +169,9 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fl.device = dev
 		if runWriteOne(fl, sizes, stdin, stdout, stderr, phaseWrite, true) == 0 {
 			succeeded++
-			fmt.Fprintf(stdout, "✓ %s — done\n", dev)
+			fmt.Fprintf(stdout, "✓ %s: done\n", dev)
 		} else {
-			fmt.Fprintf(stdout, "✗ %s — failed (see above)\n", dev)
+			fmt.Fprintf(stdout, "✗ %s: failed (see above)\n", dev)
 		}
 	}
 	fmt.Fprintf(stdout, "Bulk write: %d of %d devices succeeded.\n", succeeded, len(devices))
@@ -181,7 +181,7 @@ func runWrite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return 1
 }
 
-// checkNewFileParent verifies a new disk-image file can be created in its
+// checkNewFileParent verifies a new disk image file can be created in its
 // parent folder, before any confirmation prompt. Creating and removing a
 // probe file is the portable writability test (permission bits lie under
 // ACLs, ownership and mount flags).
@@ -253,12 +253,12 @@ func runWriteOne(fl writeFlags, sz parsedSizes, stdin io.Reader, stdout, stderr 
 		return 1
 	}
 	if targetExists && notwoe.SamePathFile(fl.image, fl.device) {
-		fmt.Fprintf(stderr, "notwoe: image and device are the same file (%s) — refusing", fl.device)
+		fmt.Fprintf(stderr, "notwoe: image and device are the same file (%s): refusing", fl.device)
 		return 1
 	}
 	if !targetExists {
 		// Fail before the confirmation prompt (not after the user typed
-		// YES) when the new disk-image file cannot even be created:
+		// YES) when the new disk image file cannot even be created:
 		// a missing or unwritable parent folder is the usual cause.
 		if err := checkNewFileParent(fl.device); err != nil {
 			fmt.Fprintln(stderr, err.Error())

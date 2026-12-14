@@ -13,6 +13,12 @@ import (
 // of treating it as a terminal write error.
 var errAuthFailed = errors.New("authentication failed")
 
+// errAuthReopened is returned internally when an elevated attempt with
+// the warning dialog's password was rejected and the password dialog
+// has been reopened for another try: the caller stops without touching
+// the status line.
+var errAuthReopened = errors.New("password dialog reopened")
+
 // sudoWaitError converts a sudo process failure into an error, tagging
 // password failures with errAuthFailed.
 func sudoWaitError(stderr string, werr error) error {

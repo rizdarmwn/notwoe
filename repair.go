@@ -64,7 +64,7 @@ func RepairBootloader(src *Source, dev *BlockDevice, opts WindowsOptions) (strin
 		return "", fmt.Errorf("no EFI System Partition found on %s (GPT ESP or MBR 0xEF partition required)", dev.Path())
 	}
 	if partCount == 1 {
-		return "", fmt.Errorf("refusing bootloader repair: %s has a single-partition layout, so its only partition also holds the install files — rewriting it as an ESP would erase them. Rewrite the USB with notwoe instead", dev.Path())
+		return "", fmt.Errorf("refusing bootloader repair: %s has a single-partition layout, so its only partition also holds the install files. Rewriting it as an ESP would erase them. Rewrite the USB with notwoe instead", dev.Path())
 	}
 	switch bootMode {
 	case "legacy", "bios":

@@ -70,7 +70,7 @@ func parseFlagSet(fs *flag.FlagSet, args []string) error {
 	text := buf.String()
 	if name, ok := undefinedFlagName(err); ok {
 		if suggestion := suggestFlag(fs, name); suggestion != "" {
-			fmt.Fprintf(out, "notwoe: unknown flag %s — did you mean %s?\n", flagDisplay(name), flagDisplay(suggestion))
+			fmt.Fprintf(out, "notwoe: unknown flag %s: did you mean %s?\n", flagDisplay(name), flagDisplay(suggestion))
 			// Drop the flag package's own error line; keep the usage
 			// text that followed it.
 			if i := strings.IndexByte(text, '\n'); i >= 0 {
@@ -250,7 +250,7 @@ func printPermissionHint(stderr io.Writer, err error, sub string, origArgs []str
 		return
 	}
 	if s := sudoRerun(sub, origArgs); s != "" {
-		fmt.Fprintf(stderr, "notwoe: writing to a physical disk needs administrator rights — re-run the same command with sudo:\n  %s\n", s)
+		fmt.Fprintf(stderr, "notwoe: writing to a physical disk needs administrator rights. Re-run the same command with sudo:\n  %s\n", s)
 	}
 }
 
@@ -371,8 +371,8 @@ func runList(args []string, stdout, stderr io.Writer) int {
 	if !anyRemovable {
 		// Empty-state guidance: the table above only offered internal
 		// disks, which a first-time user mistakes for "my USB is missing".
-		fmt.Fprintln(stdout, "\nNo removable devices detected — plug in a USB drive, then run 'notwoe list' again.")
-		fmt.Fprintln(stdout, "No USB handy? Write to a disk-image file instead (no administrator rights needed):")
+		fmt.Fprintln(stdout, "\nNo removable devices detected. Plug in a USB drive, then run 'notwoe list' again.")
+		fmt.Fprintln(stdout, "No USB handy? Write to a disk image file instead (no administrator rights needed):")
 		fmt.Fprintln(stdout, "  notwoe write --image <iso> --device disk.img --mode dd")
 	}
 	return 0
@@ -420,9 +420,9 @@ func runInfo(args []string, stdout, stderr io.Writer) int {
 		if _, serr := os.Stat(image); serr == nil {
 			// The file exists but is not a readable ISO/UDF image: most
 			// often a raw .img, which info cannot inspect but write can
-			// still copy byte-for-byte. Say the next step instead of
+			// still copy byte for byte. Say the next step instead of
 			// leaving the sector-level parse error as the whole answer.
-			fmt.Fprintf(stderr, "notwoe: info reads ISO/UDF images only — a raw disk image cannot be inspected this way, but it can still be written byte-for-byte:\n  notwoe write --image %s --device <device> --mode dd\n", shellJoin([]string{image}))
+			fmt.Fprintf(stderr, "notwoe: info reads ISO/UDF images only. A raw disk image cannot be inspected this way, but it can still be written byte for byte:\n  notwoe write --image %s --device <device> --mode dd\n", shellJoin([]string{image}))
 		}
 		return 1
 	}

@@ -32,7 +32,7 @@ Commands:
 
 Write flags:
   --image <path>        Source ISO/image (required)
-  --device <path>       Target device or disk-image file (required)
+  --device <path>       Target device or disk image file (required)
   --mode auto|dd|windows
                         auto (default): windows mode for Windows install
                         ISOs, DD otherwise. dd = raw copy. windows =
@@ -50,17 +50,17 @@ Write flags:
   --split-part-size <size>
                         Max install.swm part in single-fat32 layout
                         (default: FAT32 4 GiB-1)
-  --allow-non-windows   Allow windows mode for a non-Windows image
+  --allow-non-windows   Allow windows mode for an image that is not Windows media
   --label <text>       Volume label (default: from ISO volume id)
   --esp-size <size>     EFI system partition size e.g. 512MiB (auto by default)
   --esp-cluster-size <size>
                         ESP FAT32 cluster size e.g. 4KiB (auto by default)
   --data-cluster-size <size>
                         Data partition cluster size e.g. 32KiB (auto)
-  --device-size <size>  Size for a new/empty disk-image file (windows mode)
+  --device-size <size>  Size for a new/empty disk image file (windows mode)
   --yes                 Skip the confirmation prompt
   --force               Allow mounted devices, resizing an existing disk
-                        image file, and (windows mode) non-Windows images
+                        image file, and (windows mode) images that are not Windows media
   --force-system-disk   Allow writing to the disk containing '/'
   --skip-verify         Skip SHA-256 read-back verification
   --check-flash         Run a bad-block/flash-integrity check of the whole
@@ -78,8 +78,8 @@ Examples:
 
 Physical disks need administrator rights: prefix write, check and repair
 with sudo (Linux/macOS) or use an elevated prompt (Windows). Writing to a
-disk-image file instead (third example) needs no USB drive and no
-administrator rights — a good way to try the flow first.
+disk image file instead (third example) needs no USB drive and no
+administrator rights. It is a good way to try the flow first.
 
 Run 'notwoe help <command>' or 'notwoe <command> --help' for command flags.
 `
@@ -138,7 +138,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runWrite(args[1:], stdin, stdout, stderr)
 	default:
 		if suggestion := suggestCommand(args[0]); suggestion != "" {
-			fmt.Fprintf(stderr, "notwoe: unknown command %q — did you mean %q?\n\n%s", args[0], suggestion, usageText)
+			fmt.Fprintf(stderr, "notwoe: unknown command %q: did you mean %q?\n\n%s", args[0], suggestion, usageText)
 		} else {
 			fmt.Fprintf(stderr, "notwoe: unknown command %q\n\n%s", args[0], usageText)
 		}
