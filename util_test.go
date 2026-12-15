@@ -19,6 +19,13 @@ func TestParseSize(t *testing.T) {
 		"1T":      1 << 40,
 		"100B":    100,
 		" 3 MiB ": 3 << 20,
+		// Localized digits normalize to ASCII (Arabic-Indic,
+		// Extended Arabic-Indic, fullwidth), Arabic decimal separator.
+		"٥١٢MiB":   512 << 20,
+		"۵۱۲MiB":   512 << 20,
+		"１６GiB":    16 << 30,
+		"1٫5GiB":   3 << 29,
+		"١٬٠٢٤KiB": 1 << 20,
 	}
 	for in, want := range cases {
 		got, err := ParseSize(in)

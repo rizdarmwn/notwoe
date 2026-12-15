@@ -96,9 +96,9 @@ func newTestApp(devicePath string, deviceSize int64, confirmSummary *string) *gu
 	fake := notwoe.DeviceInfo{Name: "fake0", Path: devicePath, Size: deviceSize, Removable: true, Model: "FakeDisk"}
 	a.listDevices = func() ([]notwoe.DeviceInfo, error) { return []notwoe.DeviceInfo{fake}, nil }
 	a.pickImage = func() (string, error) { return "", nil }
-	a.confirm = func(_ *ui.Context, kind, summary string, _ bool) (string, bool) {
-		if confirmSummary != nil {
-			*confirmSummary = summary
+	a.confirm = func(_ *ui.Context, kind string, summaryRender func() string, _ bool) (string, bool) {
+		if confirmSummary != nil && summaryRender != nil {
+			*confirmSummary = summaryRender()
 		}
 		return "", true
 	}
@@ -422,7 +422,7 @@ func TestDeviceListAutoUpdates(t *testing.T) {
 
 	a := newApp()
 	a.listDevices = func() ([]notwoe.DeviceInfo, error) { return devs, nil }
-	a.confirm = func(*ui.Context, string, string, bool) (string, bool) { return "", true }
+	a.confirm = func(*ui.Context, string, func() string, bool) (string, bool) { return "", true }
 	a.pickImage = func() (string, error) { return "", nil }
 	tt := ui.NewTester(a.view, 760, 720)
 
@@ -624,17 +624,17 @@ func TestViewWrongPasswordReopensDialog(t *testing.T) {
 	a := newTestApp(devicePath, 512<<20, nil)
 	var mu sync.Mutex
 	var attempts []string
-	a.runElevated = func(req writeRequest, password string, onProgress func(frac float64, phase string)) (string, error) {
+	a.runElevated = func(req writeRequest, password string, onProgress func(frac float64, phase string)) (opResult, error) {
 		mu.Lock()
 		attempts = append(attempts, password)
 		mu.Unlock()
 		if password != "secret123" {
-			return "", fmt.Errorf("%w: sudo: 1 incorrect password attempt", errAuthFailed)
+			return opResult{}, fmt.Errorf("%w: sudo: 1 incorrect password attempt", errAuthFailed)
 		}
 		if onProgress != nil {
 			onProgress(1, "Writing data partition (exFAT)")
 		}
-		return "Done. Wrote test image (stubbed elevated write)", nil
+		return opResult{text: "Done. Wrote test image (stubbed elevated write)"}, nil
 	}
 	tt := ui.NewTester(a.view, 760, 720)
 
@@ -705,9 +705,9 @@ func TestViewAuthCancelAndEscape(t *testing.T) {
 
 	a := newTestApp(devicePath, 512<<20, nil)
 	var calls atomic.Int32
-	a.runElevated = func(req writeRequest, password string, onProgress func(frac float64, phase string)) (string, error) {
+	a.runElevated = func(req writeRequest, password string, onProgress func(frac float64, phase string)) (opResult, error) {
 		calls.Add(1)
-		return "should not be called", nil
+		return opResult{text: "should not be called"}, nil
 	}
 	tt := ui.NewTester(a.view, 760, 720)
 	if err := tt.Click("Image"); err != nil {
@@ -759,8 +759,8 @@ func TestViewElevatedGenericErrorNoReopen(t *testing.T) {
 	}
 
 	a := newTestApp(devicePath, 512<<20, nil)
-	a.runElevated = func(req writeRequest, password string, onProgress func(frac float64, phase string)) (string, error) {
-		return "", fmt.Errorf("disk vanished mid-write")
+	a.runElevated = func(req writeRequest, password string, onProgress func(frac float64, phase string)) (opResult, error) {
+		return opResult{}, fmt.Errorf("disk vanished mid-write")
 	}
 	tt := ui.NewTester(a.view, 760, 720)
 	if err := tt.Click("Image"); err != nil {
@@ -881,7 +881,7 @@ func TestViewInvalidESPSizeShowsError(t *testing.T) {
 		t.Fatalf("click write: %v (texts=%q)", err, tt.Texts())
 	}
 	waitFor(t, tt, "invalid ESP size error", func() bool {
-		return a.espSizeErr.Peek() != "" && strings.Contains(a.espSizeErr.Peek(), "Invalid ESP size")
+		return a.espSizeErr.Peek() != "" && tt.HasText("Invalid ESP size")
 	})
 	checkClean(t, tt)
 }
@@ -933,7 +933,7 @@ func TestViewAutoSelectsFirstRemovableDevice(t *testing.T) {
 	a.listDevices = func() ([]notwoe.DeviceInfo, error) {
 		return []notwoe.DeviceInfo{internal, usb1, usb2}, nil
 	}
-	a.confirm = func(*ui.Context, string, string, bool) (string, bool) { return "", true }
+	a.confirm = func(*ui.Context, string, func() string, bool) (string, bool) { return "", true }
 	a.pickImage = func() (string, error) { return "", nil }
 	tt := ui.NewTester(a.view, 760, 720)
 
@@ -957,7 +957,7 @@ func TestViewNoDevicesPlaceholderAndManualPath(t *testing.T) {
 	a.listDevices = func() ([]notwoe.DeviceInfo, error) {
 		return []notwoe.DeviceInfo{{Path: "/dev/sda", Size: 512 << 30, Removable: false, Model: "InternalSSD"}}, nil
 	}
-	a.confirm = func(*ui.Context, string, string, bool) (string, bool) { return "", true }
+	a.confirm = func(*ui.Context, string, func() string, bool) (string, bool) { return "", true }
 	a.pickImage = func() (string, error) { return "", nil }
 	tt := ui.NewTester(a.view, 760, 720)
 
@@ -1524,16 +1524,16 @@ func TestViewCancelWriteElevated(t *testing.T) {
 	}
 
 	a := newTestApp(devicePath, 512<<20, nil)
-	a.runElevated = func(req writeRequest, password string, onProgress func(frac float64, phase string)) (string, error) {
+	a.runElevated = func(req writeRequest, password string, onProgress func(frac float64, phase string)) (opResult, error) {
 		// Block until the user cancels, like a long elevated write.
 		deadline := time.Now().Add(30 * time.Second)
 		for time.Now().Before(deadline) {
 			if a.cancelOp.Load() {
-				return "", fmt.Errorf("writing ESP partition: %w", notwoe.ErrCancelled)
+				return opResult{}, fmt.Errorf("writing ESP partition: %w", notwoe.ErrCancelled)
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
-		return "", fmt.Errorf("stub elevated writer was never cancelled")
+		return opResult{}, fmt.Errorf("stub elevated writer was never cancelled")
 	}
 	tt := ui.NewTester(a.view, 760, 720)
 	if err := tt.Click("Image"); err != nil {
@@ -1735,8 +1735,8 @@ func TestRunElevatedHelperFastFinishRace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runElevatedHelper err=%v, want the finished result", err)
 	}
-	if !strings.Contains(res, "stubbed fast") {
-		t.Errorf("result=%q, want stubbed fast result", res)
+	if !strings.Contains(res.text, "stubbed fast") {
+		t.Errorf("result=%q, want stubbed fast result", res.text)
 	}
 }
 
@@ -1894,8 +1894,8 @@ func TestViewSizeFieldErrorAndFocus(t *testing.T) {
 		t.Fatalf("click write: %v (texts=%q)", err, tt.Texts())
 	}
 	waitFor(t, tt, "ESP size field error", func() bool { return a.espSizeErr.Peek() != "" })
-	if !strings.Contains(a.espSizeErr.Peek(), "512MiB") {
-		t.Errorf("field error lacks the next step: %q", a.espSizeErr.Peek())
+	if !strings.Contains(sizeErrText(a.espSizeErr.Peek(), "ESP size"), "512MiB") {
+		t.Errorf("field error lacks the next step: %q (raw value %q)", sizeErrText(a.espSizeErr.Peek(), "ESP size"), a.espSizeErr.Peek())
 	}
 	info, ok := tt.AccessByRole(ui.RoleTextField, "ESP size")
 	if !ok {
@@ -2072,13 +2072,13 @@ func TestBulkTargetsAndSummary(t *testing.T) {
 	if got := a.bulkTargets.Peek(); len(got) != 2 || got[1] != "/dev/sdb" {
 		t.Fatalf("after re-add targets=%v, want [/dev/sdc /dev/sdb]", got)
 	}
-	if got := bulkReadinessText("/x/ubuntu.iso", []string{"/dev/sdb"}, 0, true); !strings.Contains(got, "Ready: ubuntu.iso → 1 devices (DD mode)") {
+	if got := bulkReadinessText("/x/ubuntu.iso", []string{"/dev/sdb"}, 0, true); !strings.Contains(got, "Ready: ubuntu.iso → 1 device (DD mode)") {
 		t.Errorf("bulk readiness=%q", got)
 	}
 	if got := bulkReadinessText("/x/ubuntu.iso", nil, 1, true); !strings.Contains(got, "Step 2: tick at least one device") {
 		t.Errorf("bulk readiness empty=%q", got)
 	}
-	text, kind := bulkSummary([]string{"/dev/sdb", "/dev/sdc"}, []string{"Done (verified)", ""}, []error{nil, errTestBulk})
+	text, kind := bulkSummary([]string{"/dev/sdb", "/dev/sdc"}, []string{"Done (verified)", ""}, []bool{true, false}, []error{nil, errTestBulk})
 	if kind != 1 || !strings.Contains(text, "Bulk write complete: 1 of 2 devices succeeded") || !strings.Contains(text, "✗ /dev/sdc") {
 		t.Errorf("bulkSummary=(%q,%d)", text, kind)
 	}
@@ -2154,8 +2154,8 @@ func TestViewBulkModeWrite(t *testing.T) {
 	a.pickImage = func() (string, error) { return "", nil }
 	var confirmKind, confirmSummary string
 	var confirmNeedsPw bool
-	a.confirm = func(_ *ui.Context, kind, summary string, needsPw bool) (string, bool) {
-		confirmKind, confirmSummary = kind, summary
+	a.confirm = func(_ *ui.Context, kind string, summaryRender func() string, needsPw bool) (string, bool) {
+		confirmKind, confirmSummary = kind, summaryRender()
 		confirmNeedsPw = needsPw
 		return "", true
 	}
@@ -2231,20 +2231,20 @@ func TestViewBulkModeElevated(t *testing.T) {
 	fakeB := notwoe.DeviceInfo{Path: devB, Size: 16 << 20, Removable: true, Model: "StickB"}
 	a.listDevices = func() ([]notwoe.DeviceInfo, error) { return []notwoe.DeviceInfo{fakeA, fakeB}, nil }
 	a.pickImage = func() (string, error) { return "", nil }
-	a.confirm = func(*ui.Context, string, string, bool) (string, bool) { return "", true }
+	a.confirm = func(*ui.Context, string, func() string, bool) (string, bool) { return "", true }
 	var mu sync.Mutex
 	var elevatedPaths []string
-	a.runElevated = func(req writeRequest, password string, onProgress func(frac float64, phase string)) (string, error) {
+	a.runElevated = func(req writeRequest, password string, onProgress func(frac float64, phase string)) (opResult, error) {
 		mu.Lock()
 		elevatedPaths = append(elevatedPaths, req.devicePath)
 		mu.Unlock()
 		if password != "secret123" {
-			return "", fmt.Errorf("%w: sudo: 1 incorrect password attempt", errAuthFailed)
+			return opResult{}, fmt.Errorf("%w: sudo: 1 incorrect password attempt", errAuthFailed)
 		}
 		if onProgress != nil {
 			onProgress(1, "Writing image (DD)")
 		}
-		return "Done. Wrote stubbed bulk image (DD mode, verified)", nil
+		return opResult{text: "Done. Wrote stubbed bulk image (DD mode, verified)", verified: true}, nil
 	}
 	tt := ui.NewTester(a.view, 760, 720)
 	if err := tt.Click("Image"); err != nil {
@@ -2335,9 +2335,9 @@ func TestViewBulkAuthEscapeCancelsBatch(t *testing.T) {
 	fakeB := notwoe.DeviceInfo{Path: devB, Size: 16 << 20, Removable: true, Model: "StickB"}
 	a.listDevices = func() ([]notwoe.DeviceInfo, error) { return []notwoe.DeviceInfo{fakeA, fakeB}, nil }
 	a.pickImage = func() (string, error) { return "", nil }
-	a.confirm = func(*ui.Context, string, string, bool) (string, bool) { return "", true }
-	a.runElevated = func(writeRequest, string, func(float64, string)) (string, error) {
-		return "", fmt.Errorf("elevated writer must not run after Escape")
+	a.confirm = func(*ui.Context, string, func() string, bool) (string, bool) { return "", true }
+	a.runElevated = func(writeRequest, string, func(float64, string)) (opResult, error) {
+		return opResult{}, fmt.Errorf("elevated writer must not run after Escape")
 	}
 	tt := ui.NewTester(a.view, 760, 720)
 	if err := tt.Click("Image"); err != nil {

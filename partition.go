@@ -83,7 +83,7 @@ func readSectors(r io.ReaderAt, startSector uint64, n int) ([]byte, error) {
 // backup entries+header at the end of the disk.
 func writeGPT(w io.WriterAt, totalSectors uint64, diskGUID GUID, parts []PartitionSpec) error {
 	if totalSectors < 34+33 {
-		return fmt.Errorf("disk too small for GPT (%d sectors)", totalSectors)
+		return &GPTTooSmallError{Sectors: totalSectors}
 	}
 	if err := validatePartitions(parts, totalSectors); err != nil {
 		return err

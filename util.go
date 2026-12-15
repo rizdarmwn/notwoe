@@ -188,10 +188,36 @@ func FormatBytes(n int64) string {
 	return fmt.Sprintf("%.1f %s", v, units[i])
 }
 
+// normalizeLatinDigits maps localized digits to ASCII: Arabic-Indic
+// (٠-٩), Extended Arabic-Indic (۰-۹), and fullwidth (０-９) digits,
+// plus the Arabic decimal separator (٫) to '.' and the thousands
+// separator (٬) dropped. Size fields in Arabic locales otherwise
+// reject perfectly reasonable input.
+func normalizeLatinDigits(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= '٠' && r <= '٩':
+			return '0' + (r - '٠')
+		case r >= '۰' && r <= '۹':
+			return '0' + (r - '۰')
+		case r >= '０' && r <= '９':
+			return '0' + (r - '０')
+		case r == '٫':
+			return '.'
+		case r == '٬':
+			return -1
+		default:
+			return r
+		}
+	}, s)
+}
+
 // ParseSize parses a size like "512MiB", "2G", "1024" (bytes). Suffixes are
-// binary (1024-based): B, K/KB/KiB, M/MB/MiB, G/GB/GiB, T/TB/TiB.
+// binary (1024-based): B, K/KB/KiB, M/MB/MiB, G/GB/GiB, T/TB/TiB. Digits
+// in Arabic-Indic, Extended Arabic-Indic, or fullwidth form are accepted
+// and normalized to ASCII.
 func ParseSize(s string) (int64, error) {
-	s = strings.TrimSpace(s)
+	s = normalizeLatinDigits(strings.TrimSpace(s))
 	if s == "" {
 		return 0, fmt.Errorf("empty size")
 	}

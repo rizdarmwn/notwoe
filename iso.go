@@ -39,7 +39,7 @@ func tryISO(f *os.File) (*isoBackend, error) {
 		return nil, err
 	}
 	if st.Size() < 18*isoSectorSize {
-		return nil, fmt.Errorf("file too small to be an ISO image (%d bytes)", st.Size())
+		return nil, &ISOTooSmallError{Size: st.Size()}
 	}
 	var pvd, joliet []byte
 	terminator := false
@@ -77,7 +77,7 @@ func tryISO(f *os.File) (*isoBackend, error) {
 		}
 	}
 	if pvd == nil {
-		return nil, fmt.Errorf("no ISO9660 Primary Volume Descriptor at sector 16")
+		return nil, &NoISO9660Error{}
 	}
 	b.info.SystemID = trimField(string(pvd[8:40]))
 	b.info.VolumeID = trimField(string(pvd[40:72]))

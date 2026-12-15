@@ -115,7 +115,11 @@ mode (auto-selected from the image contents on load, overridable; including
 single-FAT32 and legacy BIOS options, bootloader repair, and a flash
 integrity check), confirmation dialog with the
 full plan, progress bar + taskbar progress. Devices are removable-only and
-re-checked automatically every 10 seconds.
+re-checked automatically every 10 seconds. The GUI is available in
+ten languages — English, Bahasa Indonesia, 简体中文， 繁體中文，
+日本語， Русский， العربية， Deutsch, Español, and Français
+(language picker in the footer; it follows the system language by
+default). The CLI remains English-only.
 
 ```sh
 cd cmd/notwoe-gui && go tool mygo dev     # live-reload development

@@ -10,25 +10,54 @@ import (
 	"strings"
 )
 
+// RepairResult describes a completed bootloader repair in structured
+// form, so frontends can render it in their own language.
+type RepairResult struct {
+	DevicePath string
+	ImagePath  string
+	FileCount  int
+	ESPBytes   int64
+	Legacy     bool
+	Verified   bool
+}
+
 // RepairBootloader rewrites the EFI System Partition on dev from src's
 // boot files. opts.Force allows a source that is not detected as Windows
 // media; opts.Verify (default off here unless set) re-reads the ESP and
 // compares every file hash. It returns a human-readable summary.
 func RepairBootloader(src *Source, dev *BlockDevice, opts WindowsOptions) (string, error) {
+	r, err := RepairBootloaderDetailed(src, dev, opts)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Bootloader repaired: rewrote the EFI System Partition on %s from %s (%d files, ESP %s).", r.DevicePath, r.ImagePath, r.FileCount, FormatBytes(r.ESPBytes))
+	if r.Legacy {
+		b.WriteString("\nLegacy BIOS boot code restored in the partition boot sector.")
+	}
+	if r.Verified {
+		b.WriteString("\nVerification: SHA-256 read-back OK")
+	}
+	return b.String(), nil
+}
+
+// RepairBootloaderDetailed is RepairBootloader returning the structured
+// result instead of a formatted summary.
+func RepairBootloaderDetailed(src *Source, dev *BlockDevice, opts WindowsOptions) (RepairResult, error) {
 	win := src.info.Windows
 	if !win.IsWindows && !opts.Force {
-		return "", fmt.Errorf("image does not look like a Windows installation medium (install image: %q, UEFI boot file: %q, boot.wim: %q); pass --force to override", win.InstallImage, win.UEFIBootFile, win.BootWimFile)
+		return RepairResult{}, &NotWindowsImageError{InstallImage: win.InstallImage, UEFIBootFile: win.UEFIBootFile, BootWIM: win.BootWimFile, Repair: true}
 	}
 	espFiles := espFilesForWindows(src.Files())
 	if len(espFiles) == 0 {
-		return "", fmt.Errorf("no UEFI boot files (efi/) found in image; cannot repair a bootloader from it (use --mode dd to write the image raw)")
+		return RepairResult{}, &NoUEFIBootFilesError{Repair: true}
 	}
 
 	bootMode := strings.ToLower(strings.TrimSpace(opts.BootMode))
 	switch bootMode {
 	case "", "uefi", "legacy", "bios":
 	default:
-		return "", fmt.Errorf("invalid boot mode %q (want uefi or legacy)", opts.BootMode)
+		return RepairResult{}, &InvalidOptionError{Kind: "bootmode", Value: opts.BootMode}
 	}
 
 	// Locate the existing ESP from the partition table.
@@ -49,7 +78,7 @@ func RepairBootloader(src *Source, dev *BlockDevice, opts WindowsOptions) (strin
 	if espSectors == 0 {
 		parts, err := ReadMBR(dev)
 		if err != nil {
-			return "", fmt.Errorf("locating EFI System Partition: %v (not a GPT or MBR disk?)", err)
+			return RepairResult{}, fmt.Errorf("locating EFI System Partition: %v (not a GPT or MBR disk?)", err)
 		}
 		partCount = len(parts)
 		for _, p := range parts {
@@ -61,10 +90,10 @@ func RepairBootloader(src *Source, dev *BlockDevice, opts WindowsOptions) (strin
 		}
 	}
 	if espSectors == 0 {
-		return "", fmt.Errorf("no EFI System Partition found on %s (GPT ESP or MBR 0xEF partition required)", dev.Path())
+		return RepairResult{}, &NoESPError{Path: dev.Path()}
 	}
 	if partCount == 1 {
-		return "", fmt.Errorf("refusing bootloader repair: %s has a single-partition layout, so its only partition also holds the install files. Rewriting it as an ESP would erase them. Rewrite the USB with notwoe instead", dev.Path())
+		return RepairResult{}, &SinglePartitionRepairError{Path: dev.Path()}
 	}
 	switch bootMode {
 	case "legacy", "bios":
@@ -90,7 +119,7 @@ func RepairBootloader(src *Source, dev *BlockDevice, opts WindowsOptions) (strin
 	}
 	espSpc, err := fat32SectorsFromBytes(opts.ESPClusterSize)
 	if err != nil {
-		return "", err
+		return RepairResult{}, err
 	}
 
 	espPlans, espTrackers := trackedPlanFiles(src, espFiles, opts.Verify)
@@ -101,10 +130,10 @@ func RepairBootloader(src *Source, dev *BlockDevice, opts WindowsOptions) (strin
 		SectorsPerCluster: espSpc,
 	})
 	if err != nil {
-		return "", fmt.Errorf("planning ESP repair: %w", err)
+		return RepairResult{}, fmt.Errorf("planning ESP repair: %w", err)
 	}
 	if espPlan.requiredBytes() > espBytes {
-		return "", fmt.Errorf("EFI System Partition on %s is %s, but the boot files from this image need %s", dev.Path(), FormatBytes(espBytes), FormatBytes(espPlan.requiredBytes()))
+		return RepairResult{}, &ESPTooSmallForFilesError{Path: dev.Path(), ESP: espBytes, Needs: espPlan.requiredBytes()}
 	}
 
 	prog := opts.Progress
@@ -125,13 +154,13 @@ func RepairBootloader(src *Source, dev *BlockDevice, opts WindowsOptions) (strin
 	if err := writeFAT32(dev, espOffset, espSectors, espPlan,
 		fat32Options{Label: label, VolumeID: volumeID, AllowSmall: espBytes < 512<<20, SectorsPerCluster: espSpc, BootCode: espBootCode},
 		addProgress(prog)); err != nil {
-		return "", fmt.Errorf("writing repaired ESP: %w", err)
+		return RepairResult{}, fmt.Errorf("writing repaired ESP: %w", err)
 	}
 	if prog != nil {
 		prog.EndPhase()
 	}
 	if err := dev.Sync(); err != nil {
-		return "", fmt.Errorf("syncing device: %w", err)
+		return RepairResult{}, fmt.Errorf("syncing device: %w", err)
 	}
 	rereadPartitions(dev)
 
@@ -140,20 +169,19 @@ func RepairBootloader(src *Source, dev *BlockDevice, opts WindowsOptions) (strin
 			prog.StartPhase("Verifying EFI System Partition", espTotal)
 		}
 		if err := verifyFATPartition(dev, espOffset, trackerHashes(espTrackers), prog, "ESP"); err != nil {
-			return "", err
+			return RepairResult{}, err
 		}
 		if prog != nil {
 			prog.EndPhase()
 		}
 	}
 
-	var b strings.Builder
-	fmt.Fprintf(&b, "Bootloader repaired: rewrote the EFI System Partition on %s from %s (%d files, ESP %s).", dev.Path(), src.info.ImagePath, len(espFiles), FormatBytes(espBytes))
-	if legacyESP {
-		b.WriteString("\nLegacy BIOS boot code restored in the partition boot sector.")
-	}
-	if opts.Verify {
-		b.WriteString("\nVerification: SHA-256 read-back OK")
-	}
-	return b.String(), nil
+	return RepairResult{
+		DevicePath: dev.Path(),
+		ImagePath:  src.info.ImagePath,
+		FileCount:  len(espFiles),
+		ESPBytes:   espBytes,
+		Legacy:     legacyESP,
+		Verified:   opts.Verify,
+	}, nil
 }

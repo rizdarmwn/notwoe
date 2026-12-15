@@ -2,6 +2,7 @@
   "name": "notwoe",
   "identifier": "com.rizdarmwn.notwoe",
   "version": "0.3.4",
+  "i18n": { "dir": "locales", "source": "en" },
   "out": "build",
   "ios": { "minimumSystemVersion": "17.0" },
   "android": { "minSdk": 26 }

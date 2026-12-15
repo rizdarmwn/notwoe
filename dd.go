@@ -84,10 +84,10 @@ func WriteDDImage(srcPath string, dev *BlockDevice, opts DDOptions) (DDResult, e
 		return res, fmt.Errorf("cannot determine source size: %w", err)
 	}
 	if srcSize < 0 {
-		return res, fmt.Errorf("invalid source size %d", srcSize)
+		return res, &InvalidSourceSizeError{Size: srcSize}
 	}
 	if !dev.isRegular && srcSize > dev.Size() {
-		return res, fmt.Errorf("image (%s) is larger than device %s (%s)", FormatBytes(srcSize), dev.path, FormatBytes(dev.Size()))
+		return res, &ImageLargerThanDeviceError{ImageSize: srcSize, DevicePath: dev.path, DeviceSize: dev.Size()}
 	}
 	if _, err := src.Seek(0, io.SeekStart); err != nil {
 		return res, err
@@ -153,7 +153,7 @@ func WriteDDImage(srcPath string, dev *BlockDevice, opts DDOptions) (DDResult, e
 		}
 		res.DeviceSHA256 = hex.EncodeToString(dh.Sum(nil))
 		if res.DeviceSHA256 != res.SourceSHA256 {
-			return res, fmt.Errorf("verification failed: device SHA-256 %s != source SHA-256 %s", res.DeviceSHA256, res.SourceSHA256)
+			return res, &VerificationFailedError{DeviceHash: res.DeviceSHA256, SourceHash: res.SourceSHA256}
 		}
 		res.Verified = true
 		if prog != nil {

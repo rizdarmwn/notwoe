@@ -1,0 +1,531 @@
+{
+  "@@locale": "en",
+  "appTagline": "Write ISOs to drives, either in Windows mode or DD mode.",
+  "selectDeviceHere": "Select device here",
+  "diskFallback": "Disk",
+  "imageHeading": "IMAGE",
+  "imageLabel": "Image",
+  "imageDescription": "Path to the ISO or disk image to write. The full path is shown in the box, so two images with the same file name stay distinguishable.",
+  "browse": "Browse…",
+  "browseTooltip": "Browse for an image file (Ctrl+O)",
+  "imageHint": "ISO, IMG or BIN file to write to the device.",
+  "windows11Link": "Need Windows 11? Download it from Microsoft ↗",
+  "windows11LinkTooltip": "Open Microsoft's Windows 11 download page in your browser",
+  "retry": "Retry",
+  "inspectingImage": "Inspecting image…",
+  "readingImage": "Reading the image contents…",
+  "noImageSelected": "No image selected yet. Click Browse…, or type or paste the ISO/IMG path above.",
+  "imageKindWindows": "Windows installation media: {path} ({size})",
+  "imageKindWindowsNoInstall": "Looks like Windows media, but no install image (sources/install.wim/.esd/.swm) was found",
+  "imageKindLinux": "Linux image: DD mode applies",
+  "imageKindOther": "Image is not Windows media: DD mode applies",
+  "filesCount": "{count, plural, one {# file} other {# files}}",
+  "@filesCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "deviceHeading": "DEVICE",
+  "deviceSelectLabel": "Device",
+  "loadingDevices": "Loading devices…",
+  "autoSelectedDevice": "Auto-selected device: {label} ({path}). Choose another device if this is not the right one.",
+  "bulkModeLabel": "Bulk mode: write this image to several devices",
+  "bulkModeDescription": "Write the same image to every ticked device in one session, confirming once for the whole batch.",
+  "bulkTickHint": "Tick each device to write to. Untick to remove it.",
+  "deviceSelectDescription": "Removable devices only. The first removable device is selected automatically until you choose one yourself.",
+  "deviceHint": "Removable devices only; the first is selected automatically. Plug in a USB drive if none is listed. Writing to a physical drive asks for your administrator password in this app. Notwoe itself never runs with sudo.",
+  "devicePathLabel": "Device path",
+  "devicePathDescription": "Target device path, for example /dev/sdb, or a disk image file path such as disk.img. Choosing a device above fills this in.",
+  "refresh": "Refresh",
+  "refreshTooltip": "Refresh device list (F5)",
+  "devicePathHint": "For example /dev/sdb, or a disk image file such as disk.img. Choosing a device above fills this in.",
+  "bulkNoneSelected": "No devices selected. Tick the devices to write to.",
+  "bulkSelectedCount": "Devices to write ({count}):",
+  "@bulkSelectedCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "deviceNotDetectedSuffix": ": not detected (unplugged?)",
+  "noRemovableDevices": "No removable devices detected. Plug in a USB drive, or add a disk image file path below.",
+  "bulkManualPlaceholder": "disk.img (disk image file)",
+  "bulkManualLabel": "Disk image file path",
+  "bulkManualDescription": "Path to a disk image file to add to the bulk list, e.g. disk.img.",
+  "addDevice": "Add device",
+  "addDeviceTooltip": "Add this disk image file to the bulk list",
+  "addedToBulk": "Added {path} to the bulk list.",
+  "modeHeading": "MODE",
+  "modeLabel": "Write mode",
+  "modeDD": "DD (raw copy)",
+  "modeWindows": "Windows (partitioned)",
+  "modeDescription": "DD copies the image byte for byte with no partition table; it suits Linux and hybrid ISOs. Windows partitions the device (a FAT32 EFI System Partition plus a data partition) so Windows Setup can boot from it.",
+  "modeHint": "DD: byte for byte copy, for Linux and hybrid ISOs. Windows: partitioned (EFI System Partition + data partition) so Windows Setup boots from USB.",
+  "autoModeChoose": "Choose an image. The write mode is selected automatically from its contents.",
+  "autoModeManual": "Write mode selected manually.",
+  "autoModeWindows": "Automatic: Windows mode (Windows media detected in the ISO contents).",
+  "autoModeDD": "Automatic: DD mode (not Windows media, copied byte for byte).",
+  "layoutSinglePartition": "Single FAT32 partition: {size}",
+  "layoutESP": "EFI System Partition (ESP) {size}",
+  "dataPartition": "Data ({format}) {size}",
+  "verifyLabel": "Verify written data (SHA-256 read-back)",
+  "verifyDescription": "After writing, notwoe reads the device back and compares the SHA-256 hash of every written file.",
+  "verifyHint": "Reads the device back and compares SHA-256 hashes of every written file.",
+  "partitionLayoutHeading": "Partition layout",
+  "partitionStyleLabel": "Partition style",
+  "bootSwitchUEFI": "Boot mode switched to UEFI. GPT cannot boot a legacy BIOS.",
+  "partitionStyleDescription": "GPT is the modern partition table used by UEFI firmware. MBR is the older partition table; it is required for legacy BIOS boot.",
+  "bootModeLabel": "Boot mode",
+  "bootUEFI": "UEFI",
+  "bootLegacy": "Legacy BIOS",
+  "partitionSwitchMBR": "Partition style switched to MBR. Legacy BIOS requires MBR.",
+  "bootModeDescription": "UEFI: the firmware loads the EFI boot application from the FAT32 EFI System Partition. Legacy BIOS: the firmware loads the MBR/VBR boot code, which starts Windows bootmgr; requires the MBR partition style.",
+  "partitionStyleHint": "GPT is for UEFI firmware. MBR is the older table legacy BIOS boot requires; UEFI loads its boot app from the EFI System Partition.",
+  "dataFormatLabel": "Data format",
+  "dataFormatSingle": "Single FAT32",
+  "dataFormatDescription": "exFAT: the standard two-partition layout; the data partition can hold files over 4 GiB. FAT32: two partitions, but no file may exceed 4 GiB. Single FAT32: one partition holding everything; an install image over 4 GiB is split into .swm parts.",
+  "dataFormatHint": "exFAT holds files over 4 GiB. FAT32 cannot (files capped at 4 GiB). Single FAT32 splits a large install image into .swm parts.",
+  "fat32TooLarge": "FAT32 cannot store files over 4 GiB. The install image is {size}, so exFAT is required.",
+  "volumeLabelLabel": "Volume label",
+  "volumeLabelPlaceholder": "Default: ISO volume ID",
+  "volumeLabelDescription": "Written as the volume label on the new partitions. Leave empty to use the ISO's volume ID (for example, WIN11 read from the ISO), or NOTWOE if the ISO has no volume ID.",
+  "espSizeLabel": "ESP size",
+  "espSizePlaceholder": "Auto: recommended size",
+  "espSizeDescription": "Size of the EFI System Partition holding the boot files. Leave empty for the automatic recommendation: at least 256 MiB, or larger when the ISO's boot files need more. Not used by the Single FAT32 layout.",
+  "espSizeHint": "EFI System Partition (ESP): leave empty for automatic sizing.",
+  "deviceSizeLabel": "Device size",
+  "deviceSizePlaceholder": "New disk image file size",
+  "deviceSizeDescription": "Total size for a new or empty disk image file. Required for new files in Windows mode. Ignored for physical devices and existing files. In DD mode, a new file is automatically sized to the image.",
+  "espClusterLabel": "ESP cluster size",
+  "espClusterPlaceholder": "Auto: recommended",
+  "espClusterDescription": "FAT32 cluster size on the EFI System Partition. Leave empty for the automatic recommended cluster size for this ISO and device. Not used by the Single FAT32 layout.",
+  "dataClusterLabel": "Data cluster size",
+  "dataClusterFAT32Description": "FAT32 cluster size for the data partition. Leave empty for the automatic recommended cluster size.",
+  "dataClusterSingleDescription": "FAT32 cluster size for the single partition. Leave empty for the automatic recommended cluster size.",
+  "dataClusterExFATDescription": "exFAT cluster size for the data partition. Leave empty for the automatic recommended cluster size.",
+  "sizesHint": "Sizes: MiB/GiB suffixes (e.g. 512MiB); empty = automatic recommendation for this ISO. Device size applies to new disk image files only.",
+  "checksHeading": "Checks",
+  "checkFlashLabel": "Bad-block / flash integrity check before writing (slow)",
+  "checkFlashDescription": "Before writing, notwoe writes position-dependent test patterns to every block of the device and reads them back. This detects bad blocks and fake-capacity flash memory. It overwrites the whole device, then writing continues.",
+  "checkFlashHint": "Overwrites the whole device with test patterns first, to catch bad blocks and fake-capacity flash.",
+  "advancedHeading": "Advanced options",
+  "advancedOverrides": "Advanced overrides",
+  "forceLabel": "Force (mounted device, resize, or image that is not Windows media)",
+  "forceDescription": "Allow writing to a mounted device, resizing an existing disk image file, or (in Windows mode) using an image that was not detected as Windows installation media.",
+  "forceSystemLabel": "Force system disk",
+  "forceSystemDescription": "Allow writing to the disk that contains the root filesystem. This can destroy the running system.",
+  "forceSystemHint": "Allows writing to the disk that contains the running system. This can destroy the running system.",
+  "forceHintNotLoaded": "Allows using a mounted device, resizing a disk image file, or (in Windows mode) using an image that is not Windows media.",
+  "forceHintWindowsNonWindows": "Currently allows using an image that is not Windows media in Windows mode (it will not boot as Windows Setup), a mounted device, and resizing a disk image file.",
+  "forceHintWindows": "Currently allows a mounted device and resizing an existing disk image file.",
+  "forceHintDD": "Currently allows a mounted device and resizing a disk image file that is smaller than the image.",
+  "layoutSummary": "Layout: {parts}",
+  "layoutBootUEFI": "UEFI boot",
+  "layoutBootLegacy": "legacy BIOS boot",
+  "layoutDataExFAT": "exFAT data",
+  "layoutDataFAT32": "FAT32 data",
+  "layoutDataSingle": "single FAT32",
+  "layoutESPAuto": "ESP auto",
+  "layoutVerifyOn": "verify on",
+  "layoutVerifyOff": "verify off",
+  "readinessSteps": "Step 1: choose an image. Step 2: choose a device. Step 3: click Write.",
+  "readinessStep2Device": "Step 2: choose a device. Plug in a USB drive, or type a disk image file path.",
+  "readinessReady": "Ready: {image} → {device} ({mode} mode)",
+  "bulkReadinessSteps": "Step 1: choose an image. Step 2: add devices. Step 3: click Write.",
+  "bulkReadinessStep2": "Step 2: tick at least one device to write to.",
+  "bulkReadinessReady": "Ready: {image} → {count, plural, one {# device} other {# devices}} ({mode} mode)",
+  "@bulkReadinessReady": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "warningWindowsModeNonWindows": "Windows mode is for Windows installation media. This image was not detected as one: the write will be refused unless Force is enabled, and forced Windows mode writes of images that are not Windows media will not boot as Windows Setup.",
+  "warningDDWindows": "DD mode copies this Windows image byte for byte with no EFI System Partition, so UEFI Setup may fail to boot, especially when install.wim exceeds 4 GiB. Use Windows mode for Windows media.",
+  "warningDDHybrid": "DD mode copies this image byte for byte and overwrites the entire target device. That works for hybrid bootable ISOs (such as most Linux installers, verified with Alpine Linux and CachyOS); an ISO without a hybrid boot layout may not boot from USB.",
+  "warningDDNoBoot": "DD mode copies this image byte for byte and overwrites the entire target device. No bootable El Torito entry (the boot marker some ISOs carry) was detected in this image, so it may not boot from USB at all.",
+  "warningLeadWindowsNonWindows": "This image will not boot as Windows Setup in Windows mode.",
+  "warningLeadDDWindows": "Windows Setup may not boot from USB in DD mode.",
+  "warningLeadDDOverwrite": "The whole device will be overwritten. That is expected for a DD copy.",
+  "warningLeadNoBoot": "This image may not boot from USB at all.",
+  "progressHeading": "Progress",
+  "progressPercent": "{pct}%",
+  "@progressPercent": {
+    "placeholders": {
+      "pct": {
+        "type": "int"
+      }
+    }
+  },
+  "cancelWrite": "Cancel write",
+  "cancelWriteTooltip": "Stop the write. The device may be left partially written.",
+  "bulkCompletePrefix": "Bulk write complete:",
+  "bulkCompleteLine": "Bulk write complete: {ok} of {total} devices succeeded.",
+  "@bulkCompleteLine": {
+    "placeholders": {
+      "ok": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "bulkLineNotAttempted": "\n✗ {device}: not attempted",
+  "bulkLineCancelled": "\n✗ {device}: cancelled during the write (device may be partial)",
+  "bulkLineError": "\n✗ {device}: {error}",
+  "bulkLineDone": "\n✓ {device}: {note}",
+  "bulkNoteDone": "done",
+  "bulkNoteDoneVerified": "done, verified",
+  "copyResult": "Copy result",
+  "copied": "Copied",
+  "deviceTools": "Device tools:",
+  "repairBootloader": "Repair bootloader",
+  "repairTooltip": "Rewrite the EFI System Partition from the selected image",
+  "checkFlashOnly": "Check flash only",
+  "checkFlashOnlyTooltip": "Destructive check of the whole device with test patterns. No image is written. (The checkbox above runs the same check before writing.)",
+  "writeButton": "Write…",
+  "writeTooltip": "Write the selected image to the device (Ctrl+Enter)",
+  "writingButton": "Writing…",
+  "writeToDevicesButton": "Write to {count, plural, one {# device} other {# devices}}…",
+  "@writeToDevicesButton": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "repairNeedsWindows": "Repair bootloader needs a Windows image. This image was not detected as one. Enable Force to try with an image that contains EFI boot files.",
+  "bulkToolsUnavailable": "The repair and flash check tools are unavailable in Bulk mode. Turn Bulk mode off to use them.",
+  "updateCheckFailed": "Update check failed",
+  "checkingForUpdates": "Checking for updates…",
+  "openReleasePage": "Open release page",
+  "openReleasePageTooltip": "Open the GitHub release in your browser",
+  "downloadAppImageUpdate": "Download AppImage update",
+  "updateAvailableLine": "Update available: {tag}",
+  "latestDevBuildLine": "Latest: {tag} (dev build)",
+  "upToDateLine": "Up to date ({version}).",
+  "helpButton": "Help",
+  "helpTooltip": "Which mode should I choose? Repair vs. write, flash check",
+  "checkUpdatesButton": "Check for updates",
+  "checkUpdatesTooltip": "Check GitHub for the latest stable release",
+  "languageLabel": "Language",
+  "languageSystem": "System",
+  "confirmBulkHeadline": "Wipe these devices clean and write the image to each?",
+  "confirmBulkVerb": "Write all",
+  "confirmRepairHeadline": "Rewrite only the EFI System Partition?",
+  "confirmRepairVerb": "Repair",
+  "confirmCheckHeadline": "Overwrite the whole device with test patterns?",
+  "confirmCheckVerb": "Check flash",
+  "confirmWriteHeadline": "Wipe this device clean and write the image?",
+  "confirmWriteVerb": "Write",
+  "confirmNeedsPassword": "Administrator rights are needed for this write. Enter your password. Only the writing steps run elevated, and notwoe stays open.",
+  "enterPasswordToContinue": "Enter your administrator password to continue, or cancel.",
+  "passwordPlaceholder": "Password",
+  "administratorPasswordLabel": "Administrator password",
+  "cancelButton": "Cancel",
+  "authDialogTitle": "Administrator permission needed",
+  "authDialogHeading": "Administrator password needed",
+  "authTargetDevices": "You don't have permission to write to {devices}. Enter your administrator password. Only the writing steps run elevated, and notwoe stays open.",
+  "authTargetDevice": "You don't have permission to write to {device}. Enter your administrator password. Only the writing step runs elevated, and notwoe stays open.",
+  "authenticateWrite": "Authenticate & write",
+  "incorrectPassword": "Incorrect password. Please try again.",
+  "waitingForPassword": "Waiting for administrator password…",
+  "cancelledWhileWaiting": "cancelled while waiting for administrator password",
+  "selectImageTitle": "Select image",
+  "diskImagesFilter": "Disk images",
+  "helpModeHeading": "Choosing a write mode",
+  "helpModeBody": "Windows mode partitions the drive (an EFI System Partition plus a data partition) so Windows Setup boots from it. Use it for Windows installation media. DD mode copies the image byte for byte with no partition table. Use it for Linux and other hybrid ISOs. The mode is normally picked automatically from the image contents. The warning above the mode control tells you when the selected mode may not boot.",
+  "helpRepairHeading": "Write vs. repair",
+  "helpRepairBody": "Write replaces everything on the device. Repair bootloader rewrites only the EFI System Partition from a Windows image and leaves the data partition untouched. Use it when a Windows USB no longer boots but its files are fine.",
+  "helpBulkHeading": "Bulk mode",
+  "helpBulkBody": "Tick several devices and they are all written in one session: preflighted together, confirmed once, then written one after another. Devices that need administrator rights are covered by a single password prompt. The final summary lists each device as done, failed, cancelled during the write, or not attempted. A partial batch can be run again by ticking only the devices that still need the image. The repair and standalone flash check tools are unavailable while Bulk mode is on.",
+  "helpFlashHeading": "Flash check",
+  "helpFlashBody": "The flash check overwrites the whole device with test patterns and reads them back, to detect bad blocks and fake-capacity drives. It destroys all data on the device; run it on its own button for a standalone check, or tick it inside Advanced options to check before writing.",
+  "helpPasswordBody": "Physical drives need administrator rights. When a write needs them, the confirmation dialog asks for your password and elevates only the writing step. Never run the app itself with sudo.",
+  "helpFirstTimeHeading": "First time? Try a disk image file",
+  "helpFirstTimeBody": "Type a new name such as disk.img as the device path to write into a file instead. No USB drive and no password needed. It is the safest way to learn the flow.",
+  "closeButton": "Close",
+  "preparing": "Preparing…",
+  "cancelling": "Cancelling…",
+  "cancellingPartial": "Cancelling… the device may be partially written.",
+  "cancelledPartial": "Cancelled. The device may be partially written. Run the write again to finish it.",
+  "cancelledNothingWritten": "Cancelled. Nothing was written.",
+  "cancelledShort": "Cancelled.",
+  "deviceOfPhase": "Device {current} of {total}: {phase}",
+  "@deviceOfPhase": {
+    "placeholders": {
+      "current": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "bulkStoppedPreflight": "Bulk write stopped before writing anything. {failed} of {total} devices failed preflight:\n{failures}\nUntick those devices and try again. The rest passed.",
+  "@bulkStoppedPreflight": {
+    "placeholders": {
+      "failed": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "bulkWriteHeader": "BULK WRITE: this image will be written to {count} devices.\n\n{summaries}",
+  "@bulkWriteHeader": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "bulkQueuedSummary": "Device: {device} (needs administrator rights; will be written elevated)",
+  "addAtLeastOneDevice": "Add at least one device in Bulk mode.",
+  "chooseDeviceToCheckIntegrity": "Choose a device to check flash integrity.",
+  "sizeFieldInvalid": "Invalid {label} \"{value}\". Use a size like 512MiB or 1GiB, or leave it empty for the automatic recommendation.",
+  "elevatedExitedWithoutResult": "elevated writer exited without a result",
+  "elevatedTimeout": "timed out waiting for elevated writer",
+  "startingElevatedWriter": "starting elevated writer: {error}",
+  "leadRepairVerified": "Bootloader repaired. The EFI System Partition was rewritten and verified.",
+  "leadRepair": "Bootloader repaired. The EFI System Partition was rewritten.",
+  "leadFlashOK": "Flash check passed. No bad blocks were found.",
+  "leadWindowsVerified": "Done. Written and verified by SHA-256 read-back. Bootable Windows media.",
+  "leadWindows": "Done. Windows image written (verification was off).",
+  "leadDDVerified": "Done. Copied byte for byte and verified by SHA-256 read-back.",
+  "leadDD": "Done. Copied byte for byte (verification was off).",
+  "phaseWritingDD": "Writing image (DD)",
+  "phaseVerifyingSHA": "Verifying (SHA-256 read-back)",
+  "phaseWritingESP": "Writing EFI system partition (FAT32)",
+  "phaseVerifyingESP": "Verifying EFI system partition",
+  "phaseWritingData": "Writing data partition ({format})",
+  "phaseVerifyingData": "Verifying data partition",
+  "phaseWritingSingle": "Writing FAT32 partition (single)",
+  "phaseVerifyingSingle": "Verifying FAT32 partition",
+  "phaseRepairingESP": "Repairing EFI System Partition (FAT32)",
+  "phaseIntegrityWriting": "Flash integrity check: writing test pattern (pass {pass}/{total})",
+  "@phaseIntegrityWriting": {
+    "placeholders": {
+      "pass": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "phaseIntegrityReading": "Flash integrity check: reading back (pass {pass}/{total})",
+  "@phaseIntegrityReading": {
+    "placeholders": {
+      "pass": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "errPermissionDenied": "permission denied accessing {path}: {error}",
+  "errInvalidPasses": "invalid flash-integrity passes {passes} (want 1-8)",
+  "@errInvalidPasses": {
+    "placeholders": {
+      "passes": {
+        "type": "int"
+      }
+    }
+  },
+  "errImageWrap": "image: {error}",
+  "errImageIsDir": "image {path} is a directory",
+  "errDeviceWrap": "device: {error}",
+  "errDeviceIsDir": "device {path} is a directory",
+  "errRepairCharDevice": "refusing to repair on character device {path}",
+  "errCheckCharDevice": "refusing to check character device {path}",
+  "errWriteCharDevice": "refusing to write to character device {path}",
+  "errNotBlockOrRegular": "device {path} is not a regular file or block device",
+  "errSameFile": "image and device are the same file ({path}): refusing",
+  "errChooseDeviceToCheck": "choose a device to check",
+  "errCannotDetermineSize": "cannot determine size of {path}: {error}",
+  "errDeviceHasSize": "device {path} has size {size}",
+  "@errDeviceHasSize": {
+    "placeholders": {
+      "size": {
+        "type": "int"
+      }
+    }
+  },
+  "errInvalidMode": "invalid mode \"{mode}\" (want auto, dd or windows)",
+  "errWindowsNeedsSizedTarget": "windows mode needs a sized target: pre-create the disk image file at the desired size, or set a device size",
+  "errImageLargerThanDevice": "image ({imageSize}) is larger than device {device} ({deviceSize})",
+  "errDeviceSizeSmaller": "device size {deviceSize} is smaller than the image ({imageSize})",
+  "errDiskImageSmaller": "disk image file {path} ({fileSize}) is smaller than the image ({imageSize}); enable Force to resize it",
+  "errResizing": "resizing {path}: {error}",
+  "summaryRepair": "WARNING: THE EFI SYSTEM PARTITION ON {device} WILL BE REWRITTEN.\n\nImage:  {image} ({imageSize})\nDevice: {deviceName}\nThe data partition is left untouched.",
+  "summaryCheck": "WARNING: FLASH INTEGRITY CHECK WILL OVERWRITE THE ENTIRE DEVICE {device} WITH TEST PATTERNS.\n\nDevice: {deviceName} ({size})\nPasses: {passes}\nAll data on the device will be destroyed.",
+  "@summaryCheck": {
+    "placeholders": {
+      "passes": {
+        "type": "int"
+      }
+    }
+  },
+  "summaryWriteHeader": "WARNING: ALL DATA ON {device} WILL BE WIPED CLEAN.\n\n",
+  "summaryImageLine": "Image:  {image} ({size})\n",
+  "summaryDeviceLine": "Device: {device}\n",
+  "summaryModeWindows": "Mode:   Windows (partitioned)\n",
+  "summaryModeDD": "Mode:   DD (raw copy)\n",
+  "summaryFormatSingle": "Format: single FAT32 partition\n",
+  "summaryClustersSingle": "Clusters: {clusters}\n",
+  "summaryPartitionsSingle": "Partitions: {style}, single FAT32 {size} (device {deviceSize})\n",
+  "summaryInstallSplit": "Install:  {install} split into {parts, plural, one {# part} other {# parts}} (max {max} each)\n",
+  "@summaryInstallSplit": {
+    "placeholders": {
+      "parts": {
+        "type": "int"
+      }
+    }
+  },
+  "summaryFormatTwoPart": "Format: ESP FAT32 + data {format}\n",
+  "summaryClustersTwoPart": "Clusters: ESP {esp} + data {data}\n",
+  "summaryPartitionsTwoPart": "Partitions: {style}, ESP {esp} + data {data} (device {deviceSize})\n",
+  "summaryBootLegacy": "Boot:   legacy BIOS (MBR/VBR boot code installed)\n",
+  "summaryLabelLine": "Label:  {label}\n",
+  "summaryWindowsForcedWarning": "WARNING: image was not detected as a Windows installation medium (forced)\n",
+  "summaryFormatRaw": "Format: raw image copy (no filesystem created)\n",
+  "summaryBytesLine": "Bytes:  {size} (raw copy to start of device)\n",
+  "summaryVerifyLine": "Verify: {word} (SHA-256 read-back)",
+  "summaryVerifyOn": "on",
+  "summaryVerifyOff": "off",
+  "summaryFlashCheckLine": "\nFlash check: bad-block/integrity, {passes, plural, one {# pass} other {# passes}} before writing (slow)",
+  "@summaryFlashCheckLine": {
+    "placeholders": {
+      "passes": {
+        "type": "int"
+      }
+    }
+  },
+  "resultWindowsWritten": "Done. Wrote Windows image to {device} ({style}).\n",
+  "resultPartitionGPT": "{name} ({guid})",
+  "resultPartitionMBR": "{name} (type {type})",
+  "resultPartitionLine": "Partition {number}: {name}, {size} at LBA {lba}\n",
+  "@resultPartitionLine": {
+    "placeholders": {
+      "number": {
+        "type": "int"
+      },
+      "lba": {
+        "type": "int"
+      }
+    }
+  },
+  "resultInstallSplit": "Install image: {install} split into {parts, plural, one {# part} other {# parts}}\n",
+  "@resultInstallSplit": {
+    "placeholders": {
+      "parts": {
+        "type": "int"
+      }
+    }
+  },
+  "resultInstallSHA": "Install image: {install} sha256:{hash}\n",
+  "resultInstallNotHashed": "Install image: {install} (not hashed: verification off)\n",
+  "resultVerificationOK": "Verification: SHA-256 read-back OK",
+  "resultFlashIntegrityOK": "\nFlash integrity: OK ({checked} checked, {passes, plural, one {# pass} other {# passes}})",
+  "@resultFlashIntegrityOK": {
+    "placeholders": {
+      "passes": {
+        "type": "int"
+      }
+    }
+  },
+  "resultDDWritten": "Done. Wrote {size} to {device} (DD mode).\n",
+  "resultSourceSHA": "Source SHA-256: {hash}\n",
+  "resultDeviceSHA": "Device SHA-256: {hash} (verified)",
+  "checkResultOK": "Flash integrity check OK: {checked} checked in {passes, plural, one {# pass} other {# passes}}, no bad blocks found",
+  "checkResultFailed": "Flash integrity check FAILED: {ranges, plural, one {# bad block range} other {# bad block ranges}} covering {badBytes} (first at {first}). {device} should not be trusted",
+  "checkFirstBadRange": "offset {offset}, {reason}",
+  "checkFirstBadNone": "none",
+  "@checkResultOK": {
+    "placeholders": {
+      "passes": {
+        "type": "int"
+      }
+    }
+  },
+  "@checkResultFailed": {
+    "placeholders": {
+      "ranges": {
+        "type": "int"
+      }
+    }
+  },
+  "imagePathPlaceholder": "path/to/image.iso",
+  "devicePathPlaceholder": "/dev/sdb or disk.img",
+  "errLibDeviceTooSmall": "device too small ({size})",
+  "errLibLayoutTooSmallSingle": "device too small: the single-FAT32 layout needs at least {needed} but device is {size}",
+  "errLibLayoutTooSmallStandard": "device too small: Windows mode needs at least {needed} (ESP {esp} + data {data}) but device is {size}",
+  "errLibESPTooSmall": "--esp-size {espSize} is too small: ESP contents need at least {needed}",
+  "errLibNotWindowsImage": "image does not look like a Windows installation medium (install image: \"{install}\", UEFI boot file: \"{uefi}\", boot.wim: \"{bootwim}\"); pass --force to override, or use --mode dd",
+  "errLibNotWindowsImageRepair": "image does not look like a Windows installation medium (install image: \"{install}\", UEFI boot file: \"{uefi}\", boot.wim: \"{bootwim}\"); pass --force to override",
+  "errLibNoUEFIBootFiles": "no UEFI boot files (efi/) found in image; cannot create a bootable Windows USB in windows mode (use --mode dd)",
+  "errLibNoUEFIBootFilesRepair": "no UEFI boot files (efi/) found in image; cannot repair a bootloader from it (use --mode dd to write the image raw)",
+  "errLibLegacyNeedsMBR": "legacy BIOS boot requires an MBR partition table (use --partition-style mbr, or --boot-mode uefi with GPT)",
+  "errLibDeviceTooLargeForMBR": "device larger than 2 TiB cannot use MBR; use --partition-style gpt",
+  "errLibInvalidClusterFAT32": "invalid FAT32 cluster size {size} (want a power of two between 512B and 64KiB)",
+  "errLibInvalidClusterExFAT": "invalid exFAT cluster size {size} (want a power of two between 512B and 32MiB)",
+  "errLibInvalidDataFormat": "invalid data format \"{value}\" (want exfat or fat32)",
+  "errLibInvalidDataFormatSingle": "invalid data format \"{value}\" for the single-fat32 layout (the single partition is always FAT32)",
+  "errLibInvalidLayout": "invalid layout \"{value}\" (want standard or single-fat32)",
+  "errLibInvalidBootMode": "invalid boot mode \"{value}\" (want uefi or legacy)",
+  "errLibInvalidPartitionStyle": "invalid partition style \"{value}\" (want gpt or mbr)",
+  "errLibInvalidSplitPartSize": "invalid split part size {size}",
+  "errLibSplitPartExceeds": "split part size {size} exceeds FAT32's maximum file size ({limit})",
+  "errLibSplitWIMTooLarge": "split WIM part {path} is {size}, over FAT32's {limit} file limit; the single-FAT32 layout cannot store it (use the standard exFAT layout)",
+  "errLibInstallExceedsFAT32": "install image {path} ({size}) exceeds FAT32's file limit and is not a .wim/.esd file that can be split",
+  "errLibGPTTooSmall": "disk too small for GPT ({sectors} sectors)",
+  "@errLibGPTTooSmall": {
+    "placeholders": {
+      "sectors": {
+        "type": "int"
+      }
+    }
+  },
+  "errLibSystemDisk": "{path} contains the root filesystem ({source}): refusing to overwrite the system disk (pass --force-system-disk only if you really mean it)",
+  "errLibMountedDevice": "{path} has mounted partitions ({targets}): unmount it first or pass --force",
+  "errLibOpenDevice": "opening {path}: {error}",
+  "errLibOpenDevicePrivileges": "opening {path}: {error} (writing to a physical disk usually requires administrator or root privileges; re-run with sudo on Linux/macOS, or from an elevated prompt on Windows)",
+  "errLibInvalidSourceSize": "invalid source size {size}",
+  "@errLibInvalidSourceSize": {
+    "placeholders": {
+      "size": {
+        "type": "int"
+      }
+    }
+  },
+  "errLibVerificationFailed": "verification failed: device SHA-256 {device} != source SHA-256 {source}",
+  "errLibISOTooSmall": "file too small to be an ISO image ({size} bytes)",
+  "@errLibISOTooSmall": {
+    "placeholders": {
+      "size": {
+        "type": "int"
+      }
+    }
+  },
+  "errLibNoISO9660": "no ISO9660 Primary Volume Descriptor at sector 16",
+  "errLibNoESP": "no EFI System Partition found on {path} (GPT ESP or MBR 0xEF partition required)",
+  "errLibSinglePartitionRepair": "refusing bootloader repair: {path} has a single-partition layout, so its only partition also holds the install files. Rewriting it as an ESP would erase them. Rewrite the USB with notwoe instead",
+  "errLibESPTooSmallForFiles": "EFI System Partition on {path} is {espSize}, but the boot files from this image need {needed}",
+  "repairResultLine": "Bootloader repaired: rewrote the EFI System Partition on {device} from {image} ({files, plural, one {# file} other {# files}}, ESP {espSize}).",
+  "@repairResultLine": {
+    "placeholders": {
+      "files": {
+        "type": "int"
+      }
+    }
+  },
+  "repairResultLegacy": "\nLegacy BIOS boot code restored in the partition boot sector."
+}

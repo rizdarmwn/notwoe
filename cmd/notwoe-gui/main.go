@@ -15,14 +15,17 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/i18n"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/rizdarmwn/notwoe"
+	"github.com/rizdarmwn/notwoe/cmd/notwoe-gui/locales"
 )
 
 var (
@@ -133,7 +136,7 @@ func formatSizeInput(n int64) string {
 	if n%(1<<20) == 0 {
 		return fmt.Sprintf("%dMiB", n/(1<<20))
 	}
-	return notwoe.FormatBytes(n)
+	return guiFormatBytes(n)
 }
 
 type guiApp struct {
@@ -148,9 +151,9 @@ type guiApp struct {
 	// confirm shows the destructive-action warning in an in-app MyGo
 	// dialog and returns the administrator password typed into it (when
 	// needsPassword) plus whether the user confirmed.
-	confirm       func(ctx *ui.Context, kind, summary string, needsPassword bool) (password string, ok bool)
+	confirm       func(ctx *ui.Context, kind string, summaryRender func() string, needsPassword bool) (password string, ok bool)
 	copyText      func(string)
-	runElevated   func(req writeRequest, password string, onProgress func(frac float64, phase string)) (string, error)
+	runElevated   func(req writeRequest, password string, onProgress func(frac float64, phase string)) (opResult, error)
 	needsPassword func(path string) bool
 
 	imagePath     *ui.Signal[string]
@@ -171,33 +174,37 @@ type guiApp struct {
 	// action kind, the summary is the preflighted plan, and the
 	// password field shows when the write will need elevation, so a
 	// physical-device write is asked about exactly once.
-	confirmOpen     *ui.Signal[bool]
-	confirmHeadline *ui.Signal[string]
-	confirmVerb     *ui.Signal[string]
-	confirmSummary  *ui.Signal[string]
-	confirmNeedsPw  *ui.Signal[bool]
-	confirmPw       *ui.Signal[string]
-	confirmErr      *ui.Signal[string]
-	confirmCh       chan confirmResult // pending warning answer (main thread only)
-	confirmActive   atomic.Bool        // single-flight guard for the warning
-	label           *ui.Signal[string]
-	espSize         *ui.Signal[string]
-	espCluster      *ui.Signal[string]
-	dataCluster     *ui.Signal[string]
-	deviceSize      *ui.Signal[string]
-	verify          *ui.Signal[bool]
-	checkFlash      *ui.Signal[bool]
-	force           *ui.Signal[bool]
-	forceSystem     *ui.Signal[bool]
-	isWindows       *ui.Signal[bool]
-	imageLoaded     *ui.Signal[bool]
-	imageHasBoot    *ui.Signal[bool]
+	confirmOpen          *ui.Signal[bool]
+	confirmKind          *ui.Signal[string] // pending action kind; headline/verb derive live
+	confirmSummary       *ui.Signal[string]
+	confirmSummaryRender func() string // re-renders the plan summary in the current language (main thread)
+	confirmNeedsPw       *ui.Signal[bool]
+	confirmPw            *ui.Signal[string]
+	confirmErr           *ui.Signal[string]
+	confirmCh            chan confirmResult // pending warning answer (main thread only)
+	confirmActive        atomic.Bool        // single-flight guard for the warning
+	langChoice           *ui.Signal[string] // language picker value: "" follows the system
+	label                *ui.Signal[string]
+	espSize              *ui.Signal[string]
+	espCluster           *ui.Signal[string]
+	dataCluster          *ui.Signal[string]
+	deviceSize           *ui.Signal[string]
+	verify               *ui.Signal[bool]
+	checkFlash           *ui.Signal[bool]
+	force                *ui.Signal[bool]
+	forceSystem          *ui.Signal[bool]
+	isWindows            *ui.Signal[bool]
+	imageLoaded          *ui.Signal[bool]
+	imageHasBoot         *ui.Signal[bool]
 
-	writing    *ui.Signal[bool]
-	progress   *ui.Signal[float64]
-	phase      *ui.Signal[string]
-	status     *ui.Signal[string]
-	statusKind *ui.Signal[int] // 0 neutral, 1 error, 2 success
+	writing        *ui.Signal[bool]
+	progress       *ui.Signal[float64]
+	phase          *ui.Signal[string]
+	status         *ui.Signal[string]
+	statusKind     *ui.Signal[int]    // 0 neutral, 1 error, 2 success
+	statusLeadKind *ui.Signal[string] // success lead kind, rendered localized at display time
+	statusRender   func() string      // re-renders the status text in the current language (main thread)
+	lastBulk       *bulkPending       // last bulk outcome, re-rendered live in the current language
 
 	// Per-field validation errors ("" = valid), shown under the size
 	// fields and used to focus the first offending field.
@@ -234,56 +241,57 @@ type guiApp struct {
 
 func newApp() *guiApp {
 	a := &guiApp{
-		listDevices:     notwoe.ListDevices,
-		checkUpdate:     notwoe.CheckLatestRelease,
-		imagePath:       ui.NewSignal(""),
-		devicePath:      ui.NewSignal(""),
-		deviceChoice:    ui.NewSignal(""),
-		modeIdx:         ui.NewSignal(0),
-		modeIsAuto:      ui.NewSignal(false),
-		partStyleIdx:    ui.NewSignal(0),
-		bootIdx:         ui.NewSignal(0),
-		dataFormatIdx:   ui.NewSignal(0),
-		installSize:     ui.NewSignal(int64(0)),
-		authOpen:        ui.NewSignal(false),
-		authError:       ui.NewSignal(""),
-		authPassword:    ui.NewSignal(""),
-		confirmOpen:     ui.NewSignal(false),
-		confirmHeadline: ui.NewSignal(""),
-		confirmVerb:     ui.NewSignal(""),
-		confirmSummary:  ui.NewSignal(""),
-		confirmNeedsPw:  ui.NewSignal(false),
-		confirmPw:       ui.NewSignal(""),
-		confirmErr:      ui.NewSignal(""),
-		label:           ui.NewSignal(""),
-		espSize:         ui.NewSignal(""),
-		espCluster:      ui.NewSignal(""),
-		dataCluster:     ui.NewSignal(""),
-		deviceSize:      ui.NewSignal(""),
-		verify:          ui.NewSignal(true),
-		checkFlash:      ui.NewSignal(false),
-		force:           ui.NewSignal(false),
-		forceSystem:     ui.NewSignal(false),
-		isWindows:       ui.NewSignal(false),
-		imageLoaded:     ui.NewSignal(false),
-		imageHasBoot:    ui.NewSignal(false),
-		writing:         ui.NewSignal(false),
-		progress:        ui.NewSignal(0.0),
-		phase:           ui.NewSignal(""),
-		status:          ui.NewSignal(""), // readiness line leads at rest; status carries operation outcomes
-		statusKind:      ui.NewSignal(0),
-		advancedOpen:    ui.NewSignal(false),
-		bulkMode:        ui.NewSignal(false),
-		bulkManual:      ui.NewSignal(""),
-		bulkChecks:      make(map[string]*ui.Signal[bool]),
-		bulkTargets:     ui.NewSignalFunc[[]string](nil, slices.Equal),
-		helpOpen:        ui.NewSignal(false),
-		espSizeErr:      ui.NewSignal(""),
-		espClusterErr:   ui.NewSignal(""),
-		dataClusterErr:  ui.NewSignal(""),
-		deviceSizeErr:   ui.NewSignal(""),
-		updateURL:       ui.NewSignal(""),
-		resultCopied:    ui.NewSignal(false),
+		listDevices:    notwoe.ListDevices,
+		checkUpdate:    notwoe.CheckLatestRelease,
+		imagePath:      ui.NewSignal(""),
+		devicePath:     ui.NewSignal(""),
+		deviceChoice:   ui.NewSignal(""),
+		modeIdx:        ui.NewSignal(0),
+		modeIsAuto:     ui.NewSignal(false),
+		partStyleIdx:   ui.NewSignal(0),
+		bootIdx:        ui.NewSignal(0),
+		dataFormatIdx:  ui.NewSignal(0),
+		installSize:    ui.NewSignal(int64(0)),
+		authOpen:       ui.NewSignal(false),
+		authError:      ui.NewSignal(""),
+		authPassword:   ui.NewSignal(""),
+		confirmOpen:    ui.NewSignal(false),
+		confirmKind:    ui.NewSignal(""),
+		confirmSummary: ui.NewSignal(""),
+		confirmNeedsPw: ui.NewSignal(false),
+		confirmPw:      ui.NewSignal(""),
+		confirmErr:     ui.NewSignal(""),
+		langChoice:     ui.NewSignal(""),
+		label:          ui.NewSignal(""),
+		espSize:        ui.NewSignal(""),
+		espCluster:     ui.NewSignal(""),
+		dataCluster:    ui.NewSignal(""),
+		deviceSize:     ui.NewSignal(""),
+		verify:         ui.NewSignal(true),
+		checkFlash:     ui.NewSignal(false),
+		force:          ui.NewSignal(false),
+		forceSystem:    ui.NewSignal(false),
+		isWindows:      ui.NewSignal(false),
+		imageLoaded:    ui.NewSignal(false),
+		imageHasBoot:   ui.NewSignal(false),
+		writing:        ui.NewSignal(false),
+		progress:       ui.NewSignal(0.0),
+		phase:          ui.NewSignal(""),
+		status:         ui.NewSignal(""), // readiness line leads at rest; status carries operation outcomes
+		statusKind:     ui.NewSignal(0),
+		statusLeadKind: ui.NewSignal(""),
+		advancedOpen:   ui.NewSignal(false),
+		bulkMode:       ui.NewSignal(false),
+		bulkManual:     ui.NewSignal(""),
+		bulkChecks:     make(map[string]*ui.Signal[bool]),
+		bulkTargets:    ui.NewSignalFunc[[]string](nil, slices.Equal),
+		helpOpen:       ui.NewSignal(false),
+		espSizeErr:     ui.NewSignal(""),
+		espClusterErr:  ui.NewSignal(""),
+		dataClusterErr: ui.NewSignal(""),
+		deviceSizeErr:  ui.NewSignal(""),
+		updateURL:      ui.NewSignal(""),
+		resultCopied:   ui.NewSignal(false),
 	}
 	a.appImage = notwoe.IsAppImage()
 	a.copyText = func(s string) { mygo.Clipboard.WriteText(s) }
@@ -310,9 +318,9 @@ const windows11DownloadURL = "https://www.microsoft.com/en-us/software-download/
 func deviceLabel(d notwoe.DeviceInfo) string {
 	model := d.Model
 	if model == "" {
-		model = "Disk"
+		model = locales.DiskFallback()
 	}
-	label := fmt.Sprintf("%s · %s", model, notwoe.FormatBytes(d.Size))
+	label := fmt.Sprintf("%s · %s", model, guiFormatBytes(d.Size))
 	if d.Serial != "" {
 		label += " · " + d.Serial
 	}
@@ -324,13 +332,13 @@ func deviceLabel(d notwoe.DeviceInfo) string {
 func autoModeText(modeIsAuto, isWindows, loaded bool) string {
 	switch {
 	case !loaded:
-		return "Choose an image. The write mode is selected automatically from its contents."
+		return locales.AutoModeChoose()
 	case !modeIsAuto:
-		return "Write mode selected manually."
+		return locales.AutoModeManual()
 	case isWindows:
-		return "Automatic: Windows mode (Windows media detected in the ISO contents)."
+		return locales.AutoModeWindows()
 	default:
-		return "Automatic: DD mode (not Windows media, copied byte for byte)."
+		return locales.AutoModeDD()
 	}
 }
 
@@ -339,13 +347,13 @@ func autoModeText(modeIsAuto, isWindows, loaded bool) string {
 func forceHintText(modeIdx int, isWindows, loaded bool) string {
 	switch {
 	case !loaded:
-		return "Allows using a mounted device, resizing a disk image file, or (in Windows mode) using an image that is not Windows media."
+		return locales.ForceHintNotLoaded()
 	case modeIdx == 1 && !isWindows:
-		return "Currently allows using an image that is not Windows media in Windows mode (it will not boot as Windows Setup), a mounted device, and resizing a disk image file."
+		return locales.ForceHintWindowsNonWindows()
 	case modeIdx == 1:
-		return "Currently allows a mounted device and resizing an existing disk image file."
+		return locales.ForceHintWindows()
 	default:
-		return "Currently allows a mounted device and resizing a disk image file that is smaller than the image."
+		return locales.ForceHintDD()
 	}
 }
 
@@ -356,22 +364,22 @@ func forceHintText(modeIdx int, isWindows, loaded bool) string {
 func windowsOptionsSummary(partStyleIdx, bootIdx, dataFormatIdx int, espSize string, verify bool) string {
 	parts := []string{
 		[]string{"GPT", "MBR"}[partStyleIdx],
-		[]string{"UEFI boot", "legacy BIOS boot"}[bootIdx],
-		[]string{"exFAT data", "FAT32 data", "single FAT32"}[dataFormatIdx],
+		[]string{locales.LayoutBootUEFI(), locales.LayoutBootLegacy()}[bootIdx],
+		[]string{locales.LayoutDataExFAT(), locales.LayoutDataFAT32(), locales.LayoutDataSingle()}[dataFormatIdx],
 	}
 	if dataFormatIdx != 2 {
 		if v := strings.TrimSpace(espSize); v != "" {
 			parts = append(parts, "ESP "+v)
 		} else {
-			parts = append(parts, "ESP auto")
+			parts = append(parts, locales.LayoutESPAuto())
 		}
 	}
 	if verify {
-		parts = append(parts, "verify on")
+		parts = append(parts, locales.LayoutVerifyOn())
 	} else {
-		parts = append(parts, "verify off")
+		parts = append(parts, locales.LayoutVerifyOff())
 	}
-	return "Layout: " + strings.Join(parts, " · ")
+	return locales.LayoutSummary(strings.Join(parts, " · "))
 }
 
 // parseSizeOr parses a size field, falling back when empty/invalid.
@@ -402,16 +410,16 @@ func partitionFrac(espBytes, totalBytes int64) float64 {
 // confirm is passed.
 func readinessText(imagePath, devicePath string, modeIdx int, loaded bool) string {
 	if !loaded || strings.TrimSpace(imagePath) == "" {
-		return "Step 1: choose an image. Step 2: choose a device. Step 3: click Write."
+		return locales.ReadinessSteps()
 	}
 	if strings.TrimSpace(devicePath) == "" {
-		return "Step 2: choose a device. Plug in a USB drive, or type a disk image file path."
+		return locales.ReadinessStep2Device()
 	}
 	mode := "DD"
 	if modeIdx == 1 {
 		mode = "Windows"
 	}
-	return fmt.Sprintf("Ready: %s → %s (%s mode)", filepath.Base(imagePath), devicePath, mode)
+	return locales.ReadinessReady(filepath.Base(imagePath), devicePath, mode)
 }
 
 // bulkPending carries a bulk write paused for administrator auth: the
@@ -420,6 +428,7 @@ func readinessText(imagePath, devicePath string, modeIdx int, loaded bool) strin
 type bulkPending struct {
 	targets     []string
 	results     []string
+	verified    []bool
 	errs        []error
 	elevatedIdx []int
 	reqs        []writeRequest // parallel to elevatedIdx
@@ -478,20 +487,20 @@ func (a *guiApp) removeBulkTarget(path string) {
 // bulk mode is on.
 func bulkReadinessText(imagePath string, targets []string, modeIdx int, loaded bool) string {
 	if !loaded || strings.TrimSpace(imagePath) == "" {
-		return "Step 1: choose an image. Step 2: add devices. Step 3: click Write."
+		return locales.BulkReadinessSteps()
 	}
 	if len(targets) == 0 {
-		return "Step 2: tick at least one device to write to."
+		return locales.BulkReadinessStep2()
 	}
 	mode := "DD"
 	if modeIdx == 1 {
 		mode = "Windows"
 	}
-	return fmt.Sprintf("Ready: %s → %d devices (%s mode)", filepath.Base(imagePath), len(targets), mode)
+	return locales.BulkReadinessReady(len(targets), filepath.Base(imagePath), mode)
 }
 
 // bulkSummary renders the per-device outcomes of a bulk write.
-func bulkSummary(targets, results []string, errs []error) (string, int) {
+func bulkSummary(targets []string, results []string, verified []bool, errs []error) (string, int) {
 	ok := 0
 	for _, err := range errs {
 		if err == nil {
@@ -499,23 +508,23 @@ func bulkSummary(targets, results []string, errs []error) (string, int) {
 		}
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Bulk write complete: %d of %d devices succeeded.", ok, len(targets))
+	b.WriteString(locales.BulkCompleteLine(ok, len(targets)))
 	for i, t := range targets {
 		if errs[i] != nil {
 			switch {
 			case errors.Is(errs[i], errBulkNotAttempted):
-				fmt.Fprintf(&b, "\n✗ %s: not attempted", t)
+				b.WriteString(locales.BulkLineNotAttempted(t))
 			case errors.Is(errs[i], notwoe.ErrCancelled):
-				fmt.Fprintf(&b, "\n✗ %s: cancelled during the write (device may be partial)", t)
+				b.WriteString(locales.BulkLineCancelled(t))
 			default:
-				fmt.Fprintf(&b, "\n✗ %s: %v", t, errs[i])
+				b.WriteString(locales.BulkLineError(t, errs[i].Error()))
 			}
 		} else {
-			note := "done"
-			if strings.Contains(results[i], "SHA-256 read-back OK") || strings.Contains(results[i], "(verified)") {
-				note = "done, verified"
+			note := locales.BulkNoteDone()
+			if (i < len(verified) && verified[i]) || strings.Contains(results[i], "SHA-256 read-back OK") || strings.Contains(results[i], "(verified)") {
+				note = locales.BulkNoteDoneVerified()
 			}
-			fmt.Fprintf(&b, "\n✓ %s: %s", t, note)
+			b.WriteString(locales.BulkLineDone(t, note))
 		}
 	}
 	kind := 1
@@ -527,7 +536,7 @@ func bulkSummary(targets, results []string, errs []error) (string, int) {
 
 // cancelledStatus is shown when an operation is stopped mid-write: the
 // device is left partially written and must be rewritten to be usable.
-const cancelledStatus = "Cancelled. The device may be partially written. Run the write again to finish it."
+func cancelledStatus() string { return locales.CancelledPartial() }
 
 // removableOnly filters a device list to removable devices (the picker
 // never offers fixed/internal disks; a disk image file can still be typed
@@ -545,15 +554,69 @@ func removableOnly(devs []notwoe.DeviceInfo) []notwoe.DeviceInfo {
 func (a *guiApp) setStatus(text string, kind int) {
 	a.status.Set(text)
 	a.statusKind.Set(kind)
+	a.statusRender = nil
+	a.lastBulk = nil
+	if a.statusLeadKind != nil {
+		a.statusLeadKind.Set("")
+	}
 	if a.resultCopied != nil {
 		a.resultCopied.Set(false)
 	}
 }
 
-// sizeFieldError is the plain-language message shown under a size field
-// that failed to parse, with the next step.
-func sizeFieldError(label, value string) string {
-	return fmt.Sprintf("Invalid %s %q. Use a size like 512MiB or 1GiB, or leave it empty for the automatic recommendation.", label, value)
+// statusText renders the status line in the current language: a stored
+// bulk outcome or a re-renderable text wins over the frozen string.
+func (a *guiApp) statusText() string {
+	frozen := a.status.Get() // always tracked, so bindings re-run on change
+	if a.lastBulk != nil {
+		text, _ := bulkSummary(a.lastBulk.targets, a.lastBulk.results, a.lastBulk.verified, a.lastBulk.errs)
+		return text
+	}
+	if a.statusRender != nil {
+		return a.statusRender()
+	}
+	return frozen
+}
+
+// isBulkStatus reports whether the status line shows a bulk outcome.
+func (a *guiApp) isBulkStatus() bool {
+	if a.lastBulk != nil {
+		return true
+	}
+	return strings.HasPrefix(a.status.Get(), locales.BulkCompletePrefix())
+}
+
+// successLeadText is the success panel's lead line: the outcome's own
+// localized lead when the operation provided one, else derived from the
+// (English) helper result text.
+func (a *guiApp) successLeadText() string {
+	if kind := a.statusLeadKind.Get(); kind != "" {
+		if lead := leadForKind(kind); lead != "" {
+			return lead
+		}
+	}
+	if a.lastBulk != nil {
+		text, _ := bulkSummary(a.lastBulk.targets, a.lastBulk.results, a.lastBulk.verified, a.lastBulk.errs)
+		return firstLine(text)
+	}
+	return successLead(a.status.Get())
+}
+
+// setPhaseText shows an operation phase, translating library phase
+// names into the app's language where they are known.
+func (a *guiApp) setPhaseText(phase string) {
+	a.phase.Set(translatePhase(phase))
+}
+
+// sizeErrText renders the plain-language message shown under a size
+// field that failed to parse, with the next step. The field signals
+// hold the raw invalid value; rendering here keeps the message in the
+// current language.
+func sizeErrText(value, label string) string {
+	if value == "" {
+		return ""
+	}
+	return locales.SizeFieldInvalid(label, value)
 }
 
 // focusFirstInvalidField moves keyboard focus (and scroll) to the first
@@ -598,6 +661,59 @@ func (a *guiApp) focusFirstInvalidField(ctx *ui.Context) {
 	}
 }
 
+// translatePhase maps a library progress phase name to its localized
+// equivalent. Unknown phases (including future ones) pass through in
+// English.
+func translatePhase(phase string) string {
+	switch phase {
+	case "Writing image (DD)":
+		return locales.PhaseWritingDD()
+	case "Verifying (SHA-256 read-back)":
+		return locales.PhaseVerifyingSHA()
+	case "Writing EFI system partition (FAT32)":
+		return locales.PhaseWritingESP()
+	case "Verifying EFI system partition", "Verifying EFI System Partition":
+		return locales.PhaseVerifyingESP()
+	case "Verifying data partition":
+		return locales.PhaseVerifyingData()
+	case "Writing FAT32 partition (single)":
+		return locales.PhaseWritingSingle()
+	case "Verifying FAT32 partition":
+		return locales.PhaseVerifyingSingle()
+	case "Repairing EFI System Partition (FAT32)":
+		return locales.PhaseRepairingESP()
+	}
+	if rest, ok := strings.CutPrefix(phase, "Writing data partition ("); ok && strings.HasSuffix(rest, ")") {
+		return locales.PhaseWritingData(strings.TrimSuffix(rest, ")"))
+	}
+	if pass, total, ok := parsePassOf(phase, "Flash integrity check: writing test pattern (pass "); ok {
+		return locales.PhaseIntegrityWriting(pass, total)
+	}
+	if pass, total, ok := parsePassOf(phase, "Flash integrity check: reading back (pass "); ok {
+		return locales.PhaseIntegrityReading(pass, total)
+	}
+	return phase
+}
+
+// parsePassOf extracts the "N/M" pass counter from a formatted
+// integrity phase name with the given prefix.
+func parsePassOf(phase, prefix string) (int, int, bool) {
+	rest, ok := strings.CutPrefix(phase, prefix)
+	if !ok || !strings.HasSuffix(rest, ")") {
+		return 0, 0, false
+	}
+	a, b, ok := strings.Cut(strings.TrimSuffix(rest, ")"), "/")
+	if !ok {
+		return 0, 0, false
+	}
+	pass, err1 := strconv.Atoi(a)
+	total, err2 := strconv.Atoi(b)
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return pass, total, true
+}
+
 // successLead turns a raw operation result into the plain reassurance
 // line shown at the top of the success panel. The full result text
 // stays below it as detail.
@@ -605,21 +721,21 @@ func successLead(result string) string {
 	switch {
 	case strings.HasPrefix(result, "Bootloader repaired"):
 		if strings.Contains(result, "Verification: SHA-256 read-back OK") {
-			return "Bootloader repaired. The EFI System Partition was rewritten and verified."
+			return locales.LeadRepairVerified()
 		}
-		return "Bootloader repaired. The EFI System Partition was rewritten."
+		return locales.LeadRepair()
 	case strings.Contains(result, "Flash integrity check OK"):
-		return "Flash check passed. No bad blocks were found."
+		return locales.LeadFlashOK()
 	case strings.Contains(result, "Wrote Windows image"):
 		if strings.Contains(result, "Verification: SHA-256 read-back OK") {
-			return "Done. Written and verified by SHA-256 read-back. Bootable Windows media."
+			return locales.LeadWindowsVerified()
 		}
-		return "Done. Windows image written (verification was off)."
+		return locales.LeadWindows()
 	case strings.Contains(result, "DD mode"):
 		if strings.Contains(result, "(verified)") {
-			return "Done. Copied byte for byte and verified by SHA-256 read-back."
+			return locales.LeadDDVerified()
 		}
-		return "Done. Copied byte for byte (verification was off)."
+		return locales.LeadDD()
 	default:
 		if i := strings.Index(result, "\n"); i >= 0 {
 			return result[:i]
@@ -639,18 +755,18 @@ func warningFor(modeIdx int, isWindows, hasBoot, loaded bool) string {
 	}
 	if modeIdx == 1 { // Windows mode
 		if !isWindows {
-			return "Windows mode is for Windows installation media. This image was not detected as one: the write will be refused unless Force is enabled, and forced Windows mode writes of images that are not Windows media will not boot as Windows Setup."
+			return locales.WarningWindowsModeNonWindows()
 		}
 		return ""
 	}
 	// DD mode (0)
 	if isWindows {
-		return "DD mode copies this Windows image byte for byte with no EFI System Partition, so UEFI Setup may fail to boot, especially when install.wim exceeds 4 GiB. Use Windows mode for Windows media."
+		return locales.WarningDDWindows()
 	}
 	if hasBoot {
-		return "DD mode copies this image byte for byte and overwrites the entire target device. That works for hybrid bootable ISOs (such as most Linux installers, verified with Alpine Linux and CachyOS); an ISO without a hybrid boot layout may not boot from USB."
+		return locales.WarningDDHybrid()
 	}
-	return "DD mode copies this image byte for byte and overwrites the entire target device. No bootable El Torito entry (the boot marker some ISOs carry) was detected in this image, so it may not boot from USB at all."
+	return locales.WarningDDNoBoot()
 }
 
 // warningText reads the current signals (in a binding) and returns the
@@ -668,17 +784,17 @@ func warningLeadFor(modeIdx int, isWindows, hasBoot, loaded bool) string {
 	}
 	if modeIdx == 1 {
 		if !isWindows {
-			return "This image will not boot as Windows Setup in Windows mode."
+			return locales.WarningLeadWindowsNonWindows()
 		}
 		return ""
 	}
 	switch {
 	case isWindows:
-		return "Windows Setup may not boot from USB in DD mode."
+		return locales.WarningLeadDDWindows()
 	case hasBoot:
-		return "The whole device will be overwritten. That is expected for a DD copy."
+		return locales.WarningLeadDDOverwrite()
 	default:
-		return "This image may not boot from USB at all."
+		return locales.WarningLeadNoBoot()
 	}
 }
 
@@ -689,9 +805,9 @@ func (a *guiApp) warningLead() string {
 func (a *guiApp) dialogPickImage() (string, error) {
 	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 		Parent: a.win,
-		Title:  "Select image",
+		Title:  locales.SelectImageTitle(),
 		Filters: []mygo.FileFilter{
-			{Name: "Disk images", Extensions: []string{"iso", "img", "bin"}},
+			{Name: locales.DiskImagesFilter(), Extensions: []string{"iso", "img", "bin"}},
 		},
 	})
 	if err != nil || len(paths) == 0 {
@@ -706,7 +822,7 @@ func (a *guiApp) dialogPickImage() (string, error) {
 // finishBulk posts the aggregate bulk outcome: success panel when
 // every device succeeded, error status otherwise.
 func (a *guiApp) finishBulk(ctx *ui.Context, bulk *bulkPending) {
-	text, kind := bulkSummary(bulk.targets, bulk.results, bulk.errs)
+	text, kind := bulkSummary(bulk.targets, bulk.results, bulk.verified, bulk.errs)
 	ctx.Post(func() {
 		a.writing.Set(false)
 		a.clearTaskbarProgress()
@@ -717,7 +833,16 @@ func (a *guiApp) finishBulk(ctx *ui.Context, bulk *bulkPending) {
 		}
 		a.phase.Set("")
 		a.setStatus(text, kind)
+		a.lastBulk = bulk
 	})
+}
+
+// firstLine returns text up to its first newline.
+func firstLine(text string) string {
+	if i := strings.Index(text, "\n"); i >= 0 {
+		return text[:i]
+	}
+	return text
 }
 
 // runBulkElevated runs the privileged remainder of a bulk write after
@@ -732,13 +857,13 @@ func (a *guiApp) runBulkElevated(ctx *ui.Context, bulk *bulkPending, pw string) 
 			overall := (float64(base+pos) + frac) / float64(total)
 			ctx.Post(func() {
 				a.progress.Set(overall)
-				a.phase.Set(fmt.Sprintf("Device %d of %d: %s", idx+1, total, phase))
+				a.phase.Set(locales.DeviceOfPhase(idx+1, total, translatePhase(phase)))
 				if a.win != nil {
 					a.win.SetProgressBar(mygo.ProgressBar{Value: overall})
 				}
 			})
 		}
-		res, rerr := a.runElevated(req, pw, onProg)
+		out, rerr := a.runElevated(req, pw, onProg)
 		if rerr != nil && (a.cancelOp.Load() || errors.Is(rerr, notwoe.ErrCancelled)) {
 			bulk.errs[idx] = notwoe.ErrCancelled
 			for _, rem := range bulk.elevatedIdx[pos+1:] {
@@ -753,10 +878,10 @@ func (a *guiApp) runBulkElevated(ctx *ui.Context, bulk *bulkPending, pw string) 
 			ctx.Post(func() {
 				a.pendingBulk = bulk
 				a.authPassword.Set("")
-				a.authError.Set("Incorrect password. Please try again.")
+				a.authError.Set(locales.IncorrectPassword())
 				a.progress.Set(float64(total-len(bulk.reqs)) / float64(total))
-				a.phase.Set("Waiting for administrator password…")
-				a.setStatus("Incorrect password. Please try again.", 1)
+				a.phase.Set(locales.WaitingForPassword())
+				a.setStatus(locales.IncorrectPassword(), 1)
 				if a.win != nil {
 					a.win.SetProgressBar(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 				}
@@ -764,7 +889,8 @@ func (a *guiApp) runBulkElevated(ctx *ui.Context, bulk *bulkPending, pw string) 
 			})
 			return
 		}
-		bulk.results[idx] = res
+		bulk.results[idx] = out.text
+		bulk.verified[idx] = out.verified
 		bulk.errs[idx] = rerr
 	}
 	a.finishBulk(ctx, bulk)
@@ -797,19 +923,19 @@ func (a *guiApp) authenticateAuth() {
 		onProg := func(frac float64, phase string) {
 			ctx.Post(func() {
 				a.progress.Set(frac)
-				a.phase.Set(phase)
+				a.setPhaseText(phase)
 				if a.win != nil {
 					a.win.SetProgressBar(mygo.ProgressBar{Value: frac})
 				}
 			})
 		}
-		result, rerr := a.runElevated(*req, pw, onProg)
+		out, rerr := a.runElevated(*req, pw, onProg)
 		ctx.Post(func() {
 			if rerr != nil && (a.cancelOp.Load() || errors.Is(rerr, notwoe.ErrCancelled)) {
 				a.writing.Set(false)
 				a.progress.Set(0)
 				a.phase.Set("")
-				a.setStatus(cancelledStatus, 1)
+				a.setStatus(cancelledStatus(), 1)
 				a.clearTaskbarProgress()
 				return
 			}
@@ -818,10 +944,10 @@ func (a *guiApp) authenticateAuth() {
 				// attempt instead of failing the write outright.
 				a.pendingAuthReq = req
 				a.authPassword.Set("")
-				a.authError.Set("Incorrect password. Please try again.")
+				a.authError.Set(locales.IncorrectPassword())
 				a.progress.Set(0)
-				a.phase.Set("Waiting for administrator password…")
-				a.setStatus("Incorrect password. Please try again.", 1)
+				a.phase.Set(locales.WaitingForPassword())
+				a.setStatus(locales.IncorrectPassword(), 1)
 				if a.win != nil {
 					a.win.SetProgressBar(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
 				}
@@ -835,7 +961,8 @@ func (a *guiApp) authenticateAuth() {
 				a.phase.Set("")
 				a.setStatus(rerr.Error(), 1)
 			} else {
-				a.setStatus(result, 2)
+				a.setStatus(out.text, 2)
+				a.statusLeadKind.Set(out.leadKind)
 			}
 		})
 	}()
@@ -851,8 +978,8 @@ func (a *guiApp) requestCancel() {
 		return
 	}
 	a.cancelOp.Store(true)
-	a.phase.Set("Cancelling…")
-	a.setStatus("Cancelling… the device may be partially written.", 1)
+	a.phase.Set(locales.Cancelling())
+	a.setStatus(locales.CancellingPartial(), 1)
 }
 
 // authDialogTargetText names what the password will be used to write:
@@ -864,9 +991,9 @@ func (a *guiApp) authDialogTargetText() string {
 		for _, idx := range a.pendingBulk.elevatedIdx {
 			names = append(names, deviceDisplayName(a.pendingBulk.targets[idx]))
 		}
-		return fmt.Sprintf("You don't have permission to write to %s. Enter your administrator password. Only the writing steps run elevated, and notwoe stays open.", strings.Join(names, ", "))
+		return locales.AuthTargetDevices(strings.Join(names, ", "))
 	}
-	return fmt.Sprintf("You don't have permission to write to %s. Enter your administrator password. Only the writing step runs elevated, and notwoe stays open.", a.devicePath.Get())
+	return locales.AuthTargetDevice(a.devicePath.Get())
 }
 
 // cancelAuth aborts the pending elevated write (dialog Cancel button, or
@@ -882,16 +1009,20 @@ func (a *guiApp) cancelAuth() {
 			// the in-process permission placeholder, which the cancel
 			// outcome replaces.
 			if bulk.results[idx] == "" {
-				bulk.errs[idx] = errors.New("cancelled while waiting for administrator password")
+				bulk.errs[idx] = errors.New(locales.CancelledWhileWaiting())
 			}
 		}
-		text, kind := bulkSummary(bulk.targets, bulk.results, bulk.errs)
+		text, kind := bulkSummary(bulk.targets, bulk.results, bulk.verified, bulk.errs)
 		a.authPassword.Set("")
 		a.authOpen.Set(false)
 		a.writing.Set(false)
 		a.progress.Set(0)
 		a.phase.Set("")
 		a.setStatus(text, kind)
+		if a.statusLeadKind != nil {
+			a.statusLeadKind.Set("")
+		}
+		a.lastBulk = bulk
 		a.clearTaskbarProgress()
 		return
 	}
@@ -901,7 +1032,7 @@ func (a *guiApp) cancelAuth() {
 	a.writing.Set(false)
 	a.progress.Set(0)
 	a.phase.Set("")
-	a.setStatus("Cancelled. Nothing was written.", 0)
+	a.setStatus(locales.CancelledNothingWritten(), 0)
 	a.clearTaskbarProgress()
 }
 
@@ -911,13 +1042,13 @@ func (a *guiApp) cancelAuth() {
 func confirmText(kind string) (headline, verb string) {
 	switch kind {
 	case "bulk":
-		return "Wipe these devices clean and write the image to each?", "Write all"
+		return locales.ConfirmBulkHeadline(), locales.ConfirmBulkVerb()
 	case "repair":
-		return "Rewrite only the EFI System Partition?", "Repair"
+		return locales.ConfirmRepairHeadline(), locales.ConfirmRepairVerb()
 	case "check":
-		return "Overwrite the whole device with test patterns?", "Check flash"
+		return locales.ConfirmCheckHeadline(), locales.ConfirmCheckVerb()
 	default:
-		return "Wipe this device clean and write the image?", "Write"
+		return locales.ConfirmWriteHeadline(), locales.ConfirmWriteVerb()
 	}
 }
 
@@ -936,7 +1067,7 @@ type confirmResult struct {
 // administrator rights, the dialog collects the password too, so the
 // user is asked once. Escape or a press outside resolves as cancel (see
 // the confirmOpen watch in view).
-func (a *guiApp) dialogConfirm(ctx *ui.Context, kind, summary string, needsPassword bool) (string, bool) {
+func (a *guiApp) dialogConfirm(ctx *ui.Context, kind string, summaryRender func() string, needsPassword bool) (string, bool) {
 	if !a.confirmActive.CompareAndSwap(false, true) {
 		// A warning is already showing. Never stack a second one; the
 		// duplicate start is refused here as a safety net behind the
@@ -944,13 +1075,12 @@ func (a *guiApp) dialogConfirm(ctx *ui.Context, kind, summary string, needsPassw
 		return "", false
 	}
 	defer a.confirmActive.Store(false)
-	headline, verb := confirmText(kind)
 	ch := make(chan confirmResult, 1)
 	ctx.Post(func() {
 		a.confirmCh = ch
-		a.confirmHeadline.Set(headline)
-		a.confirmVerb.Set(verb)
-		a.confirmSummary.Set(summary)
+		a.confirmKind.Set(kind)
+		a.confirmSummaryRender = summaryRender
+		a.confirmSummary.Set(summaryRenderOr(summaryRender, "")())
 		a.confirmNeedsPw.Set(needsPassword)
 		a.confirmPw.Set("")
 		a.confirmErr.Set("")
@@ -974,13 +1104,22 @@ func (a *guiApp) resolveConfirm(password string, ok bool) {
 	a.confirmOpen.Set(false)
 }
 
+// confirmSummaryText renders the pending plan summary in the current
+// language.
+func (a *guiApp) confirmSummaryText() string {
+	if a.confirmSummaryRender != nil {
+		return a.confirmSummaryRender()
+	}
+	return a.confirmSummary.Get()
+}
+
 // submitConfirm is the warning dialog's confirm button and password
 // field submission. An empty password when one is needed keeps the
 // dialog open with an inline error instead of resolving.
 func (a *guiApp) submitConfirm() {
 	pw := a.confirmPw.Peek()
 	if a.confirmNeedsPw.Peek() && pw == "" {
-		a.confirmErr.Set("Enter your administrator password to continue, or cancel.")
+		a.confirmErr.Set(locales.EnterPasswordToContinue())
 		return
 	}
 	a.resolveConfirm(pw, true)
@@ -1053,7 +1192,7 @@ func (a *guiApp) view() {
 		if info.VolumeID != "" {
 			fmt.Fprintf(&b, " • %s", info.VolumeID)
 		}
-		fmt.Fprintf(&b, " • %d files • %s", info.FileCount, notwoe.FormatBytes(info.ImageSize))
+		fmt.Fprintf(&b, " • %s • %s", locales.FilesCount(info.FileCount), guiFormatBytes(info.ImageSize))
 		hasBoot := false
 		if info.ElTorito != nil {
 			for _, e := range info.ElTorito.Entries {
@@ -1067,13 +1206,13 @@ func (a *guiApp) view() {
 		var kindLine string
 		switch {
 		case info.Windows.IsWindows:
-			kindLine = fmt.Sprintf("Windows installation media: %s (%s)", info.Windows.InstallImage, notwoe.FormatBytes(info.Windows.InstallImageSz))
+			kindLine = locales.ImageKindWindows(info.Windows.InstallImage, guiFormatBytes(info.Windows.InstallImageSz))
 		case (info.Windows.HasUEFIBoot || info.Windows.HasBootWim) && info.Windows.InstallImage == "":
-			kindLine = "Looks like Windows media, but no install image (sources/install.wim/.esd/.swm) was found"
+			kindLine = locales.ImageKindWindowsNoInstall()
 		case hasBoot:
-			kindLine = "Linux image: DD mode applies"
+			kindLine = locales.ImageKindLinux()
 		default:
-			kindLine = "Image is not Windows media: DD mode applies"
+			kindLine = locales.ImageKindOther()
 		}
 		sum := imageSummary{text: b.String(), kindLine: kindLine, isWindows: info.Windows.IsWindows, hasBoot: hasBoot, installSize: info.Windows.InstallImageSz}
 		if info.Windows.IsWindows {
@@ -1147,7 +1286,7 @@ func (a *guiApp) view() {
 					}
 					return titleStyle
 				})).Role(ui.RoleHeading).Level(1)
-				ui.Text("Write ISOs to drives, either in Windows mode or DD mode.").Style(mutedStyle)
+				ui.Text(locales.AppTagline()).Style(mutedStyle)
 			})
 		})
 
@@ -1158,38 +1297,38 @@ func (a *guiApp) view() {
 		ui.ScrollView().Style(s.Grow(1)).ScrollbarStyle(ui.ScrollbarStyle{TrackWidth: 8, ThumbWidth: 4}).Children(func() {
 			ui.Column().Style(s.Gap(16), s.PaddingRight(14)).Children(func() {
 				// --- Image ---
-				sectionHeading(iconDisc, "IMAGE")
+				sectionHeading(iconDisc, locales.ImageHeading())
 				ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
-					imageLabel := ui.Text("Image").Style(fieldLabelStyle)
+					imageLabel := ui.Text(locales.ImageLabel()).Style(fieldLabelStyle)
 					var imgInput ui.Element
 					ui.Row().Style(formRow).Children(func() {
-						imgInput = ui.TextInput(a.imagePath).Placeholder("path/to/image.iso").Label("Image").LabelledBy(imageLabel).Style(s.Grow(1)).Tooltip(func() string { return a.imagePath.Get() }).Description("Path to the ISO or disk image to write. The full path is shown in the box, so two images with the same file name stay distinguishable.")
-						ui.Button("").Label("Browse…").Tooltip("Browse for an image file (Ctrl+O)").KeyShortcuts(ui.Cmd, ui.KeyO).Children(func() {
+						imgInput = ui.TextInput(a.imagePath).Placeholder(locales.ImagePathPlaceholder()).Label(locales.ImageLabel()).LabelledBy(imageLabel).Style(s.Grow(1)).Tooltip(func() string { return a.imagePath.Get() }).Description(locales.ImageDescription())
+						ui.Button("").Label(locales.Browse()).Tooltip(locales.BrowseTooltip()).KeyShortcuts(ui.Cmd, ui.KeyO).Children(func() {
 							ui.Icon(iconFolder).Style(s.Width(16), s.Height(16))
-							ui.Text("Browse…")
+							ui.Text(locales.Browse())
 						}).OnClick(browseImage)
 					})
 					var imgHint ui.Element
 					ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-						imgHint = ui.Text("ISO, IMG or BIN file to write to the device.").Style(mutedStyle, s.Grow(1))
+						imgHint = ui.Text(locales.ImageHint()).Style(mutedStyle, s.Grow(1))
 						ui.Show(func() bool { return strings.TrimSpace(a.imagePath.Get()) == "" }, func() {
-							ui.Link("Need Windows 11? Download it from Microsoft ↗", windows11DownloadURL).Style(mutedStyle).Tooltip("Open Microsoft's Windows 11 download page in your browser")
+							ui.Link(locales.Windows11Link(), windows11DownloadURL).Style(mutedStyle).Tooltip(locales.Windows11LinkTooltip())
 						})
 					})
 					imgInput.DescribedBy(imgHint)
 				})
 				ui.Errored(func(err error, reset func()) {
 					ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-						ui.Text(err.Error()).Style(s.TextColor(s.Palette.Danger))
-						ui.Button("Retry").OnClick(reset)
+						ui.Text(mapLibError(err).Error()).Style(s.TextColor(s.Palette.Danger))
+						ui.Button(locales.Retry()).OnClick(reset)
 					})
 				}, func() {
 					ui.Loading(func() {
 						// Fixed height matching the loaded two-line
 						// summary, so the layout does not jump.
 						ui.Column().Style(s.Height(44), s.Gap(2)).Children(func() {
-							ui.Text("Inspecting image…").Style(mutedStyle)
-							ui.Text("Reading the image contents…").Style(mutedStyle)
+							ui.Text(locales.InspectingImage()).Style(mutedStyle)
+							ui.Text(locales.ReadingImage()).Style(mutedStyle)
 						})
 					}, func() {
 						// Kept inside this Errored boundary: reading a failed
@@ -1235,7 +1374,7 @@ func (a *guiApp) view() {
 						ui.Text(func() string {
 							sum := imageAsync.Get()
 							if sum.empty {
-								return "No image selected yet. Click Browse…, or type or paste the ISO/IMG path above."
+								return locales.NoImageSelected()
 							}
 							return sum.text
 						}).Style(mutedStyle)
@@ -1246,19 +1385,19 @@ func (a *guiApp) view() {
 				})
 
 				// --- Device ---
-				sectionHeading(iconDrive, "DEVICE")
+				sectionHeading(iconDrive, locales.DeviceHeading())
 				ui.Errored(func(err error, reset func()) {
 					ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-						ui.Text(err.Error()).Style(s.TextColor(s.Palette.Danger))
-						ui.Button("Retry").OnClick(reset)
+						ui.Text(mapLibError(err).Error()).Style(s.TextColor(s.Palette.Danger))
+						ui.Button(locales.Retry()).OnClick(reset)
 					})
 				}, func() {
 					ui.Loading(func() {
 						// Fixed height close to the loaded device
 						// section, so the layout does not jump.
 						ui.Column().Style(s.Height(170), s.Gap(8)).Children(func() {
-							ui.Text("Device").Style(fieldLabelStyle)
-							ui.Text("Loading devices…").Style(mutedStyle)
+							ui.Text(locales.DeviceSelectLabel()).Style(fieldLabelStyle)
+							ui.Text(locales.LoadingDevices()).Style(mutedStyle)
 						})
 					}, func() {
 						// Clear a stale selection when its device is
@@ -1312,33 +1451,39 @@ func (a *guiApp) view() {
 								first := current[0]
 								a.deviceChoice.Set(deviceLabel(first))
 								a.devicePath.Set(first.Path)
-								a.setStatus(fmt.Sprintf("Auto-selected device: %s (%s). Choose another device if this is not the right one.", deviceLabel(first), first.Path), 0)
+								a.setStatus(locales.AutoSelectedDevice(deviceLabel(first), first.Path), 0)
+								a.statusRender = func() string { return locales.AutoSelectedDevice(deviceLabel(first), first.Path) }
 							}
 						}, slices.Equal[[]notwoe.DeviceInfo])
 						ui.Column().Style(s.Gap(8)).Children(func() {
-							bulkBox := ui.Checkbox(a.bulkMode, "Bulk mode: write this image to several devices").Description("Write the same image to every ticked device in one session, confirming once for the whole batch.").Disabled(func() bool { return a.writing.Get() })
+							bulkBox := ui.Checkbox(a.bulkMode, locales.BulkModeLabel()).Description(locales.BulkModeDescription()).Disabled(func() bool { return a.writing.Get() })
 							// The ticking hint only makes sense once bulk
 							// mode is on; shown unticked it reads as if the
 							// (hidden) checklist were already waiting.
 							ui.Show(func() bool { return a.bulkMode.Get() }, func() {
-								bulkHint := ui.Text("Tick each device to write to. Untick to remove it.").Style(mutedStyle)
+								bulkHint := ui.Text(locales.BulkTickHint()).Style(mutedStyle)
 								bulkBox.DescribedBy(bulkHint)
 							})
 							ui.Show(func() bool { return !a.bulkMode.Get() }, func() {
-								ui.Text("Device").Style(fieldLabelStyle)
-								devSel := ui.Select(a.deviceChoice, deviceLabels).Label("Device").Style(s.Width(s.Fill)).OnChange(func() { a.deviceManual = true }).Description("Removable devices only. The first removable device is selected automatically until you choose one yourself.")
-								devHint := ui.Text("Removable devices only; the first is selected automatically. Plug in a USB drive if none is listed. Writing to a physical drive asks for your administrator password in this app. Notwoe itself never runs with sudo.").Style(mutedStyle)
+								ui.Text(locales.DeviceSelectLabel()).Style(fieldLabelStyle)
+								devSel := ui.SelectNamed(a.deviceChoice, deviceLabels, func(v string) string {
+									if v == noDevicePlaceholder {
+										return locales.SelectDeviceHere()
+									}
+									return v
+								}).Label(locales.DeviceSelectLabel()).Style(s.Width(s.Fill)).OnChange(func() { a.deviceManual = true }).Description(locales.DeviceSelectDescription())
+								devHint := ui.Text(locales.DeviceHint()).Style(mutedStyle)
 								ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
-									pathLabel := ui.Text("Device path").Style(fieldLabelStyle)
+									pathLabel := ui.Text(locales.DevicePathLabel()).Style(fieldLabelStyle)
 									var devPathInput ui.Element
 									ui.Row().Style(formRow).Children(func() {
-										devPathInput = ui.TextInput(a.devicePath).Placeholder("/dev/sdb or disk.img").Label("Device path").LabelledBy(pathLabel).Style(s.Grow(1)).Description("Target device path, for example /dev/sdb, or a disk image file path such as disk.img. Choosing a device above fills this in.")
-										ui.Button("").Label("Refresh").Tooltip("Refresh device list (F5)").KeyShortcuts(0, ui.KeyF5).OnClick(func() { ui.Refresh(devicesAsync) }).Children(func() {
+										devPathInput = ui.TextInput(a.devicePath).Placeholder(locales.DevicePathPlaceholder()).Label(locales.DevicePathLabel()).LabelledBy(pathLabel).Style(s.Grow(1)).Description(locales.DevicePathDescription())
+										ui.Button("").Label(locales.Refresh()).Tooltip(locales.RefreshTooltip()).KeyShortcuts(0, ui.KeyF5).OnClick(func() { ui.Refresh(devicesAsync) }).Children(func() {
 											ui.Icon(iconRefresh).Style(s.Width(16), s.Height(16))
-											ui.Text("Refresh")
+											ui.Text(locales.Refresh())
 										})
 									})
-									pathHint := ui.Text("For example /dev/sdb, or a disk image file such as disk.img. Choosing a device above fills this in.").Style(mutedStyle)
+									pathHint := ui.Text(locales.DevicePathHint()).Style(mutedStyle)
 									devPathInput.DescribedBy(pathHint)
 								})
 								devSel.DescribedBy(devHint)
@@ -1348,9 +1493,9 @@ func (a *guiApp) view() {
 									ui.Text(func() string {
 										n := len(a.bulkTargets.Get())
 										if n == 0 {
-											return "No devices selected. Tick the devices to write to."
+											return locales.BulkNoneSelected()
 										}
-										return fmt.Sprintf("Devices to write (%d):", n)
+										return locales.BulkSelectedCount(n)
 									}).Style(mutedStyle)
 									ui.For(bulkDevicePaths, func(p string) string { return p }, func(path string) {
 										sig := a.checkSignal(path)
@@ -1371,29 +1516,29 @@ func (a *guiApp) view() {
 										}
 										if !present {
 											if _, err := os.Stat(path); err != nil {
-												label += ": not detected (unplugged?)"
+												label += locales.DeviceNotDetectedSuffix()
 											}
 										}
 										ui.Checkbox(sig, label).Disabled(func() bool { return a.writing.Get() })
 									})
 									ui.Show(func() bool { return len(bulkDevicePaths.Get()) == 0 }, func() {
-										ui.Text("No removable devices detected. Plug in a USB drive, or add a disk image file path below.").Style(mutedStyle)
+										ui.Text(locales.NoRemovableDevices()).Style(mutedStyle)
 									})
 									ui.Row().Style(formRow).Children(func() {
-										ui.TextInput(a.bulkManual).Placeholder("disk.img (disk image file)").Label("Disk image file path").Description("Path to a disk image file to add to the bulk list, e.g. disk.img.").Style(s.Grow(1)).Disabled(func() bool { return a.writing.Get() })
-										ui.Button("Add device").Tooltip("Add this disk image file to the bulk list").Disabled(func() bool {
+										ui.TextInput(a.bulkManual).Placeholder(locales.BulkManualPlaceholder()).Label(locales.BulkManualLabel()).Description(locales.BulkManualDescription()).Style(s.Grow(1)).Disabled(func() bool { return a.writing.Get() })
+										ui.Button(locales.AddDevice()).Tooltip(locales.AddDeviceTooltip()).Disabled(func() bool {
 											p := strings.TrimSpace(a.bulkManual.Get())
 											return a.writing.Get() || p == "" || slices.Contains(a.bulkTargets.Get(), p)
 										}).OnClick(func() {
 											p := strings.TrimSpace(a.bulkManual.Peek())
 											if a.addBulkTarget(p) {
 												a.bulkManual.Set("")
-												a.setStatus(fmt.Sprintf("Added %s to the bulk list.", p), 0)
+												a.setStatus(locales.AddedToBulk(p), 0)
 											}
 										})
-										ui.Button("").Label("Refresh").Tooltip("Refresh device list (F5)").KeyShortcuts(0, ui.KeyF5).OnClick(func() { ui.Refresh(devicesAsync) }).Children(func() {
+										ui.Button("").Label(locales.Refresh()).Tooltip(locales.RefreshTooltip()).KeyShortcuts(0, ui.KeyF5).OnClick(func() { ui.Refresh(devicesAsync) }).Children(func() {
 											ui.Icon(iconRefresh).Style(s.Width(16), s.Height(16))
-											ui.Text("Refresh")
+											ui.Text(locales.Refresh())
 										})
 									})
 								})
@@ -1404,16 +1549,16 @@ func (a *guiApp) view() {
 
 				// --- Mode & options (available once an image is loaded) ---
 				ui.Column().Style(s.Gap(16)).Disabled(func() bool { return !a.imageLoaded.Get() }).Children(func() {
-					sectionHeading(iconSliders, "MODE")
+					sectionHeading(iconSliders, locales.ModeHeading())
 					var modeSeg ui.Element
 					ui.Row().Style(formRow).Children(func() {
-						modeLabel := ui.Text("Write mode").Style(fieldLabelStyle)
-						modeSeg = ui.Segmented(a.modeIdx, "DD (raw copy)", "Windows (partitioned)").Label("Write mode").OnChange(func() {
+						modeLabel := ui.Text(locales.ModeLabel()).Style(fieldLabelStyle)
+						modeSeg = ui.Segmented(a.modeIdx, locales.ModeDD(), locales.ModeWindows()).Label(locales.ModeLabel()).OnChange(func() {
 							a.modeIsAuto.Set(false)
 							a.modeManual = true
-						}).LabelledBy(modeLabel).Description("DD copies the image byte for byte with no partition table; it suits Linux and hybrid ISOs. Windows partitions the device (a FAT32 EFI System Partition plus a data partition) so Windows Setup can boot from it.")
+						}).LabelledBy(modeLabel).Description(locales.ModeDescription())
 					})
-					modeHint := ui.Text("DD: byte for byte copy, for Linux and hybrid ISOs. Windows: partitioned (EFI System Partition + data partition) so Windows Setup boots from USB.").Style(mutedStyle)
+					modeHint := ui.Text(locales.ModeHint()).Style(mutedStyle)
 					modeSeg.DescribedBy(modeHint)
 					ui.Text(func() string {
 						return autoModeText(a.modeIsAuto.Get(), a.isWindows.Get(), a.imageLoaded.Get())
@@ -1474,16 +1619,16 @@ func (a *guiApp) view() {
 								ui.Text(func() string {
 									esp, _, total := barData()
 									if a.dataFormatIdx.Get() == 2 {
-										return fmt.Sprintf("Single FAT32 partition: %s", notwoe.FormatBytes(total))
+										return locales.LayoutSinglePartition(guiFormatBytes(total))
 									}
-									return fmt.Sprintf("EFI System Partition (ESP) %s", notwoe.FormatBytes(esp))
+									return locales.LayoutESP(guiFormatBytes(esp))
 								})
 								ui.Spacer()
 								ui.Show(func() bool { return a.dataFormatIdx.Get() != 2 }, func() {
 									ui.Text(func() string {
 										_, data, _ := barData()
 										format := []string{"exFAT", "FAT32"}[min(a.dataFormatIdx.Get(), 1)]
-										return fmt.Sprintf("Data (%s) %s", format, notwoe.FormatBytes(data))
+										return locales.DataPartition(format, guiFormatBytes(data))
 									}).Style(mutedStyle)
 								})
 							})
@@ -1503,46 +1648,46 @@ func (a *guiApp) view() {
 					// it stays in the main flow where it can be seen.
 					ui.Row().Style(formRow).Children(func() {
 						ui.Column().Style(s.Gap(2)).Children(func() {
-							verifyBox := ui.Checkbox(a.verify, "Verify written data (SHA-256 read-back)").Description("After writing, notwoe reads the device back and compares the SHA-256 hash of every written file.")
-							verifyHint := ui.Text("Reads the device back and compares SHA-256 hashes of every written file.").Style(mutedStyle)
+							verifyBox := ui.Checkbox(a.verify, locales.VerifyLabel()).Description(locales.VerifyDescription())
+							verifyHint := ui.Text(locales.VerifyHint()).Style(mutedStyle)
 							verifyBox.DescribedBy(verifyHint)
 						})
 					})
 					// Everything past here is advanced: hidden behind the
 					// spoiler so the normal flow is choose image, choose
 					// device, click Write. The defaults are already right.
-					ui.Collapsible("Advanced options", a.advancedOpen, func() {
+					ui.Collapsible(locales.AdvancedHeading(), a.advancedOpen, func() {
 						ui.Show(func() bool {
 							return a.modeIdx.Get() == 1
 						}, func() {
-							ui.Text("Partition layout").Style(fieldLabelStyle)
+							ui.Text(locales.PartitionLayoutHeading()).Style(fieldLabelStyle)
 							ui.Column().Style(optionsStyle).Children(func() {
 								var partSeg, bootSeg ui.Element
 								ui.Row().Style(s.Gap(12), s.Wrap(true), s.Align(s.Center)).Children(func() {
-									partLabel := ui.Text("Partition style").Style(fieldLabelStyle)
-									partSeg = ui.Segmented(a.partStyleIdx, "GPT", "MBR").Label("Partition style").OnChange(func() {
+									partLabel := ui.Text(locales.PartitionStyleLabel()).Style(fieldLabelStyle)
+									partSeg = ui.Segmented(a.partStyleIdx, "GPT", "MBR").Label(locales.PartitionStyleLabel()).OnChange(func() {
 										if a.partStyleIdx.Peek() == 0 && a.bootIdx.Peek() == 1 {
 											a.bootIdx.Set(0) // GPT cannot BIOS-boot
-											a.setStatus("Boot mode switched to UEFI. GPT cannot boot a legacy BIOS.", 0)
+											a.setStatus(locales.BootSwitchUEFI(), 0)
 										}
-									}).LabelledBy(partLabel).Description("GPT is the modern partition table used by UEFI firmware. MBR is the older partition table; it is required for legacy BIOS boot.")
-									bootLabel := ui.Text("Boot mode").Style(fieldLabelStyle)
-									bootSeg = ui.Segmented(a.bootIdx, "UEFI", "Legacy BIOS").Label("Boot mode").OnChange(func() {
+									}).LabelledBy(partLabel).Description(locales.PartitionStyleDescription())
+									bootLabel := ui.Text(locales.BootModeLabel()).Style(fieldLabelStyle)
+									bootSeg = ui.Segmented(a.bootIdx, locales.BootUEFI(), locales.BootLegacy()).Label(locales.BootModeLabel()).OnChange(func() {
 										if a.bootIdx.Peek() == 1 && a.partStyleIdx.Peek() == 0 {
 											a.partStyleIdx.Set(1) // legacy requires MBR
-											a.setStatus("Partition style switched to MBR. Legacy BIOS requires MBR.", 0)
+											a.setStatus(locales.PartitionSwitchMBR(), 0)
 										}
-									}).LabelledBy(bootLabel).Description("UEFI: the firmware loads the EFI boot application from the FAT32 EFI System Partition. Legacy BIOS: the firmware loads the MBR/VBR boot code, which starts Windows bootmgr; requires the MBR partition style.")
+									}).LabelledBy(bootLabel).Description(locales.BootModeDescription())
 								})
-								styleHint := ui.Text("GPT is for UEFI firmware. MBR is the older table legacy BIOS boot requires; UEFI loads its boot app from the EFI System Partition.").Style(mutedStyle)
+								styleHint := ui.Text(locales.PartitionStyleHint()).Style(mutedStyle)
 								partSeg.DescribedBy(styleHint)
 								bootSeg.DescribedBy(styleHint)
 								var formatSeg ui.Element
 								ui.Row().Style(formRow).Children(func() {
-									formatLabel := ui.Text("Data format").Style(fieldLabelStyle)
-									formatSeg = ui.Segmented(a.dataFormatIdx, "exFAT", "FAT32", "Single FAT32").Label("Data format").LabelledBy(formatLabel).Description("exFAT: the standard two-partition layout; the data partition can hold files over 4 GiB. FAT32: two partitions, but no file may exceed 4 GiB. Single FAT32: one partition holding everything; an install image over 4 GiB is split into .swm parts.")
+									formatLabel := ui.Text(locales.DataFormatLabel()).Style(fieldLabelStyle)
+									formatSeg = ui.Segmented(a.dataFormatIdx, "exFAT", "FAT32", locales.DataFormatSingle()).Label(locales.DataFormatLabel()).LabelledBy(formatLabel).Description(locales.DataFormatDescription())
 								})
-								formatHint := ui.Text("exFAT holds files over 4 GiB. FAT32 cannot (files capped at 4 GiB). Single FAT32 splits a large install image into .swm parts.").Style(mutedStyle)
+								formatHint := ui.Text(locales.DataFormatHint()).Style(mutedStyle)
 								formatSeg.DescribedBy(formatHint)
 								ui.Show(func() bool {
 									return a.modeIdx.Get() == 1 && a.dataFormatIdx.Get() == 1 && a.installSize.Get() > 0xFFFFFFFF
@@ -1550,39 +1695,39 @@ func (a *guiApp) view() {
 									ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
 										ui.Icon(iconWarning).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.Danger))
 										ui.Text(func() string {
-											return fmt.Sprintf("FAT32 cannot store files over 4 GiB. The install image is %s, so exFAT is required.", notwoe.FormatBytes(a.installSize.Get()))
+											return locales.Fat32TooLarge(guiFormatBytes(a.installSize.Get()))
 										}).Style(s.FontWeight(s.Bold), s.TextColor(s.Palette.Danger)).Role(ui.RoleAlert)
 									})
 								})
 								ui.Row().Style(formRow, s.Align(s.Start)).Children(func() {
 									ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
-										volLabel := ui.Text("Volume label").Style(fieldLabelStyle)
-										ui.TextInput(a.label).Placeholder("Default: ISO volume ID").Style(s.Width(s.Fill)).LabelledBy(volLabel).Description("Written as the volume label on the new partitions. Leave empty to use the ISO's volume ID (for example, WIN11 read from the ISO), or NOTWOE if the ISO has no volume ID.")
+										volLabel := ui.Text(locales.VolumeLabelLabel()).Style(fieldLabelStyle)
+										ui.TextInput(a.label).Placeholder(locales.VolumeLabelPlaceholder()).Style(s.Width(s.Fill)).LabelledBy(volLabel).Description(locales.VolumeLabelDescription())
 
 									})
 									ui.Column().Style(s.Width(170), s.Gap(2)).Children(func() {
-										espLabel := ui.Text("ESP size").Style(fieldLabelStyle)
-										espInput := ui.TextInput(a.espSize).Placeholder("Auto: recommended size").Style(s.Width(s.Fill)).OnChange(func() {
+										espLabel := ui.Text(locales.EspSizeLabel()).Style(fieldLabelStyle)
+										espInput := ui.TextInput(a.espSize).Placeholder(locales.EspSizePlaceholder()).Style(s.Width(s.Fill)).OnChange(func() {
 											if !a.applyingDefaults {
 												a.espSizeDirty = true
 												a.espSizeErr.Set("")
 											}
-										}).Disabled(func() bool { return a.dataFormatIdx.Get() == 2 }).LabelledBy(espLabel).Description("Size of the EFI System Partition holding the boot files. Leave empty for the automatic recommendation: at least 256 MiB, or larger when the ISO's boot files need more. Not used by the Single FAT32 layout.")
-										espErrText := ui.Text(a.espSizeErr).Style(s.TextColor(s.Palette.Danger)).Hidden(func() bool { return a.espSizeErr.Get() == "" })
+										}).Disabled(func() bool { return a.dataFormatIdx.Get() == 2 }).LabelledBy(espLabel).Description(locales.EspSizeDescription())
+										espErrText := ui.Text(func() string { return sizeErrText(a.espSizeErr.Get(), locales.EspSizeLabel()) }).Style(s.TextColor(s.Palette.Danger)).Hidden(func() bool { return a.espSizeErr.Get() == "" })
 										a.espSizeEl = espInput
-										espHint := ui.Text("EFI System Partition (ESP): leave empty for automatic sizing.").Style(mutedStyle)
+										espHint := ui.Text(locales.EspSizeHint()).Style(mutedStyle)
 										espInput.DescribedBy(espHint)
 										espInput.Invalid(func() bool { return a.espSizeErr.Get() != "" }).ErrorMessage(espErrText)
 									})
 									ui.Column().Style(s.Width(190), s.Gap(2)).Children(func() {
-										devLabel := ui.Text("Device size").Style(fieldLabelStyle)
-										devSizeInput := ui.TextInput(a.deviceSize).Placeholder("New disk image file size").Style(s.Width(s.Fill)).OnChange(func() {
+										devLabel := ui.Text(locales.DeviceSizeLabel()).Style(fieldLabelStyle)
+										devSizeInput := ui.TextInput(a.deviceSize).Placeholder(locales.DeviceSizePlaceholder()).Style(s.Width(s.Fill)).OnChange(func() {
 											if !a.applyingDefaults {
 												a.deviceSizeDirty = true
 												a.deviceSizeErr.Set("")
 											}
-										}).LabelledBy(devLabel).Description("Total size for a new or empty disk image file. Required for new files in Windows mode. Ignored for physical devices and existing files. In DD mode, a new file is automatically sized to the image.")
-										devSizeErrText := ui.Text(a.deviceSizeErr).Style(s.TextColor(s.Palette.Danger)).Hidden(func() bool { return a.deviceSizeErr.Get() == "" })
+										}).LabelledBy(devLabel).Description(locales.DeviceSizeDescription())
+										devSizeErrText := ui.Text(func() string { return sizeErrText(a.deviceSizeErr.Get(), locales.DeviceSizeLabel()) }).Style(s.TextColor(s.Palette.Danger)).Hidden(func() bool { return a.deviceSizeErr.Get() == "" })
 										a.deviceSizeEl = devSizeInput
 
 										devSizeInput.Invalid(func() bool { return a.deviceSizeErr.Get() != "" }).ErrorMessage(devSizeErrText)
@@ -1590,57 +1735,57 @@ func (a *guiApp) view() {
 								})
 								ui.Row().Style(formRow, s.Align(s.Start)).Children(func() {
 									ui.Column().Style(s.Width(200), s.Gap(2)).Children(func() {
-										espCluLabel := ui.Text("ESP cluster size").Style(fieldLabelStyle)
-										espCluInput := ui.TextInput(a.espCluster).Placeholder("Auto: recommended").Style(s.Width(s.Fill)).OnChange(func() { a.espClusterErr.Set("") }).Disabled(func() bool { return a.dataFormatIdx.Get() == 2 }).LabelledBy(espCluLabel).Description("FAT32 cluster size on the EFI System Partition. Leave empty for the automatic recommended cluster size for this ISO and device. Not used by the Single FAT32 layout.")
-										espCluErrText := ui.Text(a.espClusterErr).Style(s.TextColor(s.Palette.Danger)).Hidden(func() bool { return a.espClusterErr.Get() == "" })
+										espCluLabel := ui.Text(locales.EspClusterLabel()).Style(fieldLabelStyle)
+										espCluInput := ui.TextInput(a.espCluster).Placeholder(locales.EspClusterPlaceholder()).Style(s.Width(s.Fill)).OnChange(func() { a.espClusterErr.Set("") }).Disabled(func() bool { return a.dataFormatIdx.Get() == 2 }).LabelledBy(espCluLabel).Description(locales.EspClusterDescription())
+										espCluErrText := ui.Text(func() string { return sizeErrText(a.espClusterErr.Get(), locales.EspClusterLabel()) }).Style(s.TextColor(s.Palette.Danger)).Hidden(func() bool { return a.espClusterErr.Get() == "" })
 										a.espClusterEl = espCluInput
 
 										espCluInput.Invalid(func() bool { return a.espClusterErr.Get() != "" }).ErrorMessage(espCluErrText)
 									})
 									ui.Column().Style(s.Width(210), s.Gap(2)).Children(func() {
-										dataCluLabel := ui.Text("Data cluster size").Style(fieldLabelStyle)
-										dataCluInput := ui.TextInput(a.dataCluster).Placeholder("Auto: recommended").Style(s.Width(s.Fill)).OnChange(func() { a.dataClusterErr.Set("") }).LabelledBy(dataCluLabel).Description(func() string {
+										dataCluLabel := ui.Text(locales.DataClusterLabel()).Style(fieldLabelStyle)
+										dataCluInput := ui.TextInput(a.dataCluster).Placeholder(locales.EspClusterPlaceholder()).Style(s.Width(s.Fill)).OnChange(func() { a.dataClusterErr.Set("") }).LabelledBy(dataCluLabel).Description(func() string {
 											switch a.dataFormatIdx.Get() {
 											case 1:
-												return "FAT32 cluster size for the data partition. Leave empty for the automatic recommended cluster size."
+												return locales.DataClusterFAT32Description()
 											case 2:
-												return "FAT32 cluster size for the single partition. Leave empty for the automatic recommended cluster size."
+												return locales.DataClusterSingleDescription()
 											default:
-												return "exFAT cluster size for the data partition. Leave empty for the automatic recommended cluster size."
+												return locales.DataClusterExFATDescription()
 											}
 										})
-										dataCluErrText := ui.Text(a.dataClusterErr).Style(s.TextColor(s.Palette.Danger)).Hidden(func() bool { return a.dataClusterErr.Get() == "" })
+										dataCluErrText := ui.Text(func() string { return sizeErrText(a.dataClusterErr.Get(), locales.DataClusterLabel()) }).Style(s.TextColor(s.Palette.Danger)).Hidden(func() bool { return a.dataClusterErr.Get() == "" })
 										a.dataClusterEl = dataCluInput
 
 										dataCluInput.Invalid(func() bool { return a.dataClusterErr.Get() != "" }).ErrorMessage(dataCluErrText)
 									})
 								})
-								ui.Text("Sizes: MiB/GiB suffixes (e.g. 512MiB); empty = automatic recommendation for this ISO. Device size applies to new disk image files only.").Style(mutedStyle)
+								ui.Text(locales.SizesHint()).Style(mutedStyle)
 							})
 						})
-						ui.Text("Checks").Style(fieldLabelStyle)
+						ui.Text(locales.ChecksHeading()).Style(fieldLabelStyle)
 						ui.Row().Style(formRow).Children(func() {
 							ui.Column().Style(s.Gap(2)).Children(func() {
-								flashBox := ui.Checkbox(a.checkFlash, "Bad-block / flash integrity check before writing (slow)").Description("Before writing, notwoe writes position-dependent test patterns to every block of the device and reads them back. This detects bad blocks and fake-capacity flash memory. It overwrites the whole device, then writing continues.")
-								flashHint := ui.Text("Overwrites the whole device with test patterns first, to catch bad blocks and fake-capacity flash.").Style(mutedStyle)
+								flashBox := ui.Checkbox(a.checkFlash, locales.CheckFlashLabel()).Description(locales.CheckFlashDescription())
+								flashHint := ui.Text(locales.CheckFlashHint()).Style(mutedStyle)
 								flashBox.DescribedBy(flashHint)
 							})
 						})
 						ui.Column().Style(overridesStyle).Children(func() {
 							ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
 								ui.Icon(iconWarning).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.Warning))
-								ui.Text("Advanced overrides").Style(s.FontWeight(s.Bold), s.TextColor(s.Palette.Warning))
+								ui.Text(locales.AdvancedOverrides()).Style(s.FontWeight(s.Bold), s.TextColor(s.Palette.Warning))
 							})
 							ui.Column().Style(s.Gap(2)).Children(func() {
-								forceBox := ui.Checkbox(a.force, "Force (mounted device, resize, or image that is not Windows media)").Description("Allow writing to a mounted device, resizing an existing disk image file, or (in Windows mode) using an image that was not detected as Windows installation media.")
+								forceBox := ui.Checkbox(a.force, locales.ForceLabel()).Description(locales.ForceDescription())
 								forceHint := ui.Text(func() string {
 									return forceHintText(a.modeIdx.Get(), a.isWindows.Get(), a.imageLoaded.Get())
 								}).Style(mutedStyle)
 								forceBox.DescribedBy(forceHint)
 							})
 							ui.Column().Style(s.Gap(2)).Children(func() {
-								sysBox := ui.Checkbox(a.forceSystem, "Force system disk").Description("Allow writing to the disk that contains the root filesystem. This can destroy the running system.")
-								sysHint := ui.Text("Allows writing to the disk that contains the running system. This can destroy the running system.").Style(mutedStyle).Role(ui.RoleAlert)
+								sysBox := ui.Checkbox(a.forceSystem, locales.ForceSystemLabel()).Description(locales.ForceSystemDescription())
+								sysHint := ui.Text(locales.ForceSystemHint()).Style(mutedStyle).Role(ui.RoleAlert)
 								sysBox.DescribedBy(sysHint)
 							})
 						})
@@ -1653,17 +1798,17 @@ func (a *guiApp) view() {
 		ui.Show(func() bool { return a.writing.Get() || a.progress.Get() > 0 }, func() {
 			ui.Column().Style(s.Gap(4)).Children(func() {
 				ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-					ui.ProgressBar(a.progress).Label("Progress").Style(s.Grow(1))
-					ui.Text(func() string { return fmt.Sprintf("%d%%", int(a.progress.Get()*100)) }).Style(s.FontWeight(s.Bold))
+					ui.ProgressBar(a.progress).Label(locales.ProgressHeading()).Style(s.Grow(1))
+					ui.Text(func() string { return locales.ProgressPercent(int(a.progress.Get() * 100)) }).Style(s.FontWeight(s.Bold))
 					ui.Show(func() bool { return a.writing.Get() }, func() {
-						ui.Button("Cancel write").Label("Cancel write").Tooltip("Stop the write. The device may be left partially written.").OnClick(a.requestCancel)
+						ui.Button(locales.CancelWrite()).Label(locales.CancelWrite()).Tooltip(locales.CancelWriteTooltip()).OnClick(a.requestCancel)
 					})
 				})
 				ui.Text(a.phase).Style(mutedStyle).Role(ui.RoleStatus)
 			})
 		})
-		ui.Text(a.status).Role(ui.RoleStatus).Hidden(func() bool {
-			return a.statusKind.Get() == 2 || strings.HasPrefix(a.status.Get(), "Bulk write complete:")
+		ui.Text(func() string { return a.statusText() }).Role(ui.RoleStatus).Hidden(func() bool {
+			return a.statusKind.Get() == 2 || a.isBulkStatus()
 		}).Style(s.Dynamic(func() s.Attr {
 			switch a.statusKind.Get() {
 			case 1:
@@ -1677,26 +1822,26 @@ func (a *guiApp) view() {
 		// Success panel: the plain reassurance first, the technical
 		// result (partitions, hashes) below it, copyable.
 		ui.Show(func() bool {
-			return a.statusKind.Get() == 2 || strings.HasPrefix(a.status.Get(), "Bulk write complete:")
+			return a.statusKind.Get() == 2 || a.isBulkStatus()
 		}, func() {
 			ui.Column().Style(s.Of(s.Gap(6), s.Padding(12), s.Background(s.Palette.Surface), s.Radius(10))).Children(func() {
 				ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
 					ui.Icon(iconShieldOK).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.Success))
-					ui.Text(func() string { return successLead(a.status.Get()) }).Style(s.Dynamic(func() s.Attr {
+					ui.Text(func() string { return a.successLeadText() }).Style(s.Dynamic(func() s.Attr {
 						if a.statusKind.Get() == 2 {
 							return s.TextColor(s.Palette.Success)
 						}
 						return s.TextColor(s.Palette.Warning)
 					}), s.FontWeight(s.Bold)).Role(ui.RoleStatus)
 				})
-				ui.Text(a.status).Style(mutedStyle)
+				ui.Text(func() string { return a.statusText() }).Style(mutedStyle)
 				ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-					ui.Button("Copy result").OnClick(func() {
+					ui.Button(locales.CopyResult()).OnClick(func() {
 						a.copyText(a.status.Peek())
 						a.resultCopied.Set(true)
 					})
 					ui.Show(func() bool { return a.resultCopied.Get() }, func() {
-						ui.Text("Copied").Style(mutedStyle)
+						ui.Text(locales.Copied()).Style(mutedStyle)
 					})
 				})
 			})
@@ -1720,25 +1865,25 @@ func (a *guiApp) view() {
 
 		// --- Actions ---
 		ui.Row().Style(s.Gap(8), s.Wrap(true)).Children(func() {
-			ui.Text("Device tools:").Style(mutedStyle)
-			ui.Button("").Label("Repair bootloader").Tooltip("Rewrite the EFI System Partition from the selected image").Disabled(func() bool {
+			ui.Text(locales.DeviceTools()).Style(mutedStyle)
+			ui.Button("").Label(locales.RepairBootloader()).Tooltip(locales.RepairTooltip()).Disabled(func() bool {
 				return a.writing.Get() || a.bulkMode.Get() ||
 					strings.TrimSpace(a.imagePath.Get()) == "" ||
 					strings.TrimSpace(a.devicePath.Get()) == "" ||
 					(!a.isWindows.Get() && !a.force.Get())
 			}).OnClick(a.startRepair).Children(func() {
 				ui.Icon(iconWrench).Style(s.Width(16), s.Height(16))
-				ui.Text("Repair bootloader")
+				ui.Text(locales.RepairBootloader())
 			})
-			ui.Button("").Label("Check flash only").Tooltip("Destructive check of the whole device with test patterns. No image is written. (The checkbox above runs the same check before writing.)").Disabled(func() bool {
+			ui.Button("").Label(locales.CheckFlashOnly()).Tooltip(locales.CheckFlashOnlyTooltip()).Disabled(func() bool {
 				return a.writing.Get() || a.bulkMode.Get() ||
 					strings.TrimSpace(a.devicePath.Get()) == ""
 			}).OnClick(a.startCheck).Children(func() {
 				ui.Icon(iconWarning).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.Warning))
-				ui.Text("Check flash only")
+				ui.Text(locales.CheckFlashOnly())
 			})
 			ui.Spacer()
-			ui.PrimaryButton("").Label("Write…").Tooltip("Write the selected image to the device (Ctrl+Enter)").KeyShortcuts(ui.Cmd, ui.KeyEnter).Disabled(func() bool {
+			ui.PrimaryButton("").Label(locales.WriteButton()).Tooltip(locales.WriteTooltip()).KeyShortcuts(ui.Cmd, ui.KeyEnter).Disabled(func() bool {
 				if a.writing.Get() || strings.TrimSpace(a.imagePath.Get()) == "" {
 					return true
 				}
@@ -1756,12 +1901,12 @@ func (a *guiApp) view() {
 				ui.Icon(iconWrite).Style(s.Width(16), s.Height(16))
 				ui.Text(func() string {
 					if a.writing.Get() {
-						return "Writing…"
+						return locales.WritingButton()
 					}
 					if a.bulkMode.Get() && len(a.bulkTargets.Get()) > 0 {
-						return fmt.Sprintf("Write to %d devices…", len(a.bulkTargets.Get()))
+						return locales.WriteToDevicesButton(len(a.bulkTargets.Get()))
 					}
-					return "Write…"
+					return locales.WriteButton()
 				}).Style(s.NoWrap(true))
 			})
 		})
@@ -1770,10 +1915,10 @@ func (a *guiApp) view() {
 			return a.imageLoaded.Get() && !a.isWindows.Get() && !a.force.Get() &&
 				strings.TrimSpace(a.devicePath.Get()) != ""
 		}, func() {
-			ui.Text("Repair bootloader needs a Windows image. This image was not detected as one. Enable Force to try with an image that contains EFI boot files.").Style(mutedStyle)
+			ui.Text(locales.RepairNeedsWindows()).Style(mutedStyle)
 		})
 		ui.Show(func() bool { return a.bulkMode.Get() }, func() {
-			ui.Text("The repair and flash check tools are unavailable in Bulk mode. Turn Bulk mode off to use them.").Style(mutedStyle)
+			ui.Text(locales.BulkToolsUnavailable()).Style(mutedStyle)
 		})
 
 		// --- Update check (anchored footer status bar) ---
@@ -1781,12 +1926,12 @@ func (a *guiApp) view() {
 			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 				ui.Errored(func(err error, reset func()) {
 					ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-						ui.Text("Update check failed").Style(mutedStyle)
-						ui.Button("Retry").OnClick(reset)
+						ui.Text(locales.UpdateCheckFailed()).Style(mutedStyle)
+						ui.Button(locales.Retry()).OnClick(reset)
 					})
 				}, func() {
 					ui.Loading(func() {
-						ui.Text("Checking for updates…").Style(mutedStyle)
+						ui.Text(locales.CheckingForUpdates()).Style(mutedStyle)
 					}, func() {
 						// Keep the release-page URL in a signal the Open
 						// release page button reads (the async result
@@ -1800,18 +1945,28 @@ func (a *guiApp) view() {
 				ui.Show(func() bool { return a.updateURL.Get() != "" }, func() {
 					ui.Button("").Label(func() string {
 						return updateButtonLabel(a.updateURL.Get(), a.appImage)
-					}).Tooltip("Open the GitHub release in your browser").OnClick(func() {
+					}).Tooltip(locales.OpenReleasePageTooltip()).OnClick(func() {
 						ui.Current().OpenURL(a.updateURL.Peek())
 					}).Children(func() {
 						ui.Text(func() string { return updateButtonLabel(a.updateURL.Get(), a.appImage) })
 					})
 				})
 				ui.Spacer()
-				ui.Link("Help", "").Tooltip("Which mode should I choose? Repair vs. write, flash check").OnClick(func() { a.helpOpen.Set(true) })
+				ui.SelectNamed(a.langChoice, []string{"", "en", "id", "zh-Hans", "zh-Hant", "ja", "ru", "ar", "de", "es", "fr"}, func(v string) string {
+					if v == "" {
+						sys := locales.LanguageSystem()
+						if loc := mygo.App.Locale(); loc != "" && loc != "en" {
+							return sys + " (" + i18n.Autonym(loc) + ")"
+						}
+						return sys
+					}
+					return i18n.Autonym(v)
+				}).Label(locales.LanguageLabel()).Style(s.Width(180)).OnChange(func() { mygo.App.SetLocale(a.langChoice.Peek()) })
+				ui.Link(locales.HelpButton(), "").Tooltip(locales.HelpTooltip()).OnClick(func() { a.helpOpen.Set(true) })
 				// A plain link, not a button: re-checking is ambient, and
 				// the footer stays a slim status line. The prominent
 				// buttons above appear only for update-available/failed.
-				ui.Link("Check for updates", "").Tooltip("Check GitHub for the latest stable release").OnClick(func() { ui.Refresh(updateAsync) })
+				ui.Link(locales.CheckUpdatesButton(), "").Tooltip(locales.CheckUpdatesTooltip()).OnClick(func() { ui.Refresh(updateAsync) })
 			})
 		})
 
@@ -1826,7 +1981,7 @@ func (a *guiApp) view() {
 			}
 		})
 		ui.Dialog(a.confirmOpen, func(panel ui.Element) {
-			panel.Label(a.confirmHeadline)
+			panel.Label(func() string { h, _ := confirmText(a.confirmKind.Get()); return h })
 			panel.Style(s.Dynamic(func() s.Attr {
 				w := size.Get().Width - 32
 				if w > 480 {
@@ -1839,14 +1994,14 @@ func (a *guiApp) view() {
 			}))
 			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 				ui.Icon(iconWarning).Style(s.Width(20), s.Height(20), s.TextColor(s.Palette.Warning))
-				ui.Text(a.confirmHeadline).Style(s.FontWeight(s.Bold))
+				ui.Text(func() string { h, _ := confirmText(a.confirmKind.Get()); return h }).Style(s.FontWeight(s.Bold))
 			})
 			// Short plans read inline; long ones (bulk) scroll in a
 			// bounded area so the buttons stay reachable.
-			ui.Show(func() bool { return len(a.confirmSummary.Get()) <= 600 }, func() {
-				ui.Text(a.confirmSummary)
+			ui.Show(func() bool { return len(a.confirmSummaryText()) <= 600 }, func() {
+				ui.Text(func() string { return a.confirmSummaryText() })
 			})
-			ui.Show(func() bool { return len(a.confirmSummary.Get()) > 600 }, func() {
+			ui.Show(func() bool { return len(a.confirmSummaryText()) > 600 }, func() {
 				ui.ScrollView().Style(s.Dynamic(func() s.Attr {
 					h := size.Get().Height - 380
 					if h < 140 {
@@ -1857,19 +2012,19 @@ func (a *guiApp) view() {
 					}
 					return s.Height(h)
 				})).ScrollbarStyle(ui.ScrollbarStyle{TrackWidth: 8, ThumbWidth: 4}).Children(func() {
-					ui.Text(a.confirmSummary)
+					ui.Text(func() string { return a.confirmSummaryText() })
 				})
 			})
 			ui.Show(func() bool { return a.confirmNeedsPw.Get() }, func() {
-				ui.Text("Administrator rights are needed for this write. Enter your password. Only the writing steps run elevated, and notwoe stays open.")
-				ui.TextInput(a.confirmPw).Placeholder("Password").Password(true).OnSubmit(a.submitConfirm).Label("Administrator password").Focus()
+				ui.Text(locales.ConfirmNeedsPassword())
+				ui.TextInput(a.confirmPw).Placeholder(locales.PasswordPlaceholder()).Password(true).OnSubmit(a.submitConfirm).Label(locales.AdministratorPasswordLabel()).Focus()
 			})
 			ui.Show(func() bool { return a.confirmErr.Get() != "" }, func() {
 				ui.Text(a.confirmErr).Style(s.FontWeight(s.Bold), s.TextColor(s.Palette.Danger))
 			})
 			ui.Row().Style(s.Gap(8), s.Justify(s.End)).Children(func() {
-				ui.PrimaryButton("Cancel").OnClick(func() { a.resolveConfirm("", false) })
-				ui.Button(a.confirmVerb).Style(s.TextColor(s.Palette.Danger)).OnClick(a.submitConfirm)
+				ui.PrimaryButton(locales.CancelButton()).OnClick(func() { a.resolveConfirm("", false) })
+				ui.Button(func() string { _, v := confirmText(a.confirmKind.Get()); return v }).Style(s.TextColor(s.Palette.Danger)).OnClick(a.submitConfirm)
 			})
 		})
 
@@ -1882,7 +2037,7 @@ func (a *guiApp) view() {
 			}
 		})
 		ui.Dialog(a.authOpen, func(panel ui.Element) {
-			panel.Label("Administrator permission needed")
+			panel.Label(locales.AuthDialogTitle())
 			panel.Style(s.Dynamic(func() s.Attr {
 				w := size.Get().Width - 32
 				if w > 400 {
@@ -1895,20 +2050,20 @@ func (a *guiApp) view() {
 			}))
 			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 				ui.Icon(iconWarning).Style(s.Width(20), s.Height(20), s.TextColor(s.Palette.Warning))
-				ui.Text("Administrator password needed").Style(s.FontWeight(s.Bold))
+				ui.Text(locales.AuthDialogHeading()).Style(s.FontWeight(s.Bold))
 			})
 			ui.Text(func() string { return a.authDialogTargetText() })
 			ui.Show(func() bool { return a.authError.Get() != "" }, func() {
 				ui.Text(a.authError).Style(s.FontWeight(s.Bold), s.TextColor(s.Palette.Danger))
 			})
-			ui.TextInput(a.authPassword).Placeholder("Password").Password(true).OnSubmit(a.authenticateAuth).Label("Administrator password").Focus()
+			ui.TextInput(a.authPassword).Placeholder(locales.PasswordPlaceholder()).Password(true).OnSubmit(a.authenticateAuth).Label(locales.AdministratorPasswordLabel()).Focus()
 			ui.Row().Style(s.Gap(8), s.Justify(s.End)).Children(func() {
-				ui.Button("Cancel").OnClick(a.cancelAuth)
-				ui.PrimaryButton("Authenticate & write").OnClick(a.authenticateAuth)
+				ui.Button(locales.CancelButton()).OnClick(a.cancelAuth)
+				ui.PrimaryButton(locales.AuthenticateWrite()).OnClick(a.authenticateAuth)
 			})
 		})
 		ui.Dialog(a.helpOpen, func(panel ui.Element) {
-			panel.Label("Help")
+			panel.Label(locales.HelpButton())
 			panel.Style(s.Dynamic(func() s.Attr {
 				w := size.Get().Width - 32
 				if w > 440 {
@@ -1933,22 +2088,22 @@ func (a *guiApp) view() {
 				return s.Height(h)
 			})).ScrollbarStyle(ui.ScrollbarStyle{TrackWidth: 8, ThumbWidth: 4}).Children(func() {
 				ui.Column().Style(s.Gap(8), s.PaddingRight(12)).Children(func() {
-					ui.Text("Choosing a write mode").Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
-					ui.Text("Windows mode partitions the drive (an EFI System Partition plus a data partition) so Windows Setup boots from it. Use it for Windows installation media. DD mode copies the image byte for byte with no partition table. Use it for Linux and other hybrid ISOs. The mode is normally picked automatically from the image contents. The warning above the mode control tells you when the selected mode may not boot.")
-					ui.Text("Write vs. repair").Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
-					ui.Text("Write replaces everything on the device. Repair bootloader rewrites only the EFI System Partition from a Windows image and leaves the data partition untouched. Use it when a Windows USB no longer boots but its files are fine.")
-					ui.Text("Bulk mode").Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
-					ui.Text("Tick several devices and they are all written in one session: preflighted together, confirmed once, then written one after another. Devices that need administrator rights are covered by a single password prompt. The final summary lists each device as done, failed, cancelled during the write, or not attempted. A partial batch can be run again by ticking only the devices that still need the image. The repair and standalone flash check tools are unavailable while Bulk mode is on.")
-					ui.Text("Flash check").Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
-					ui.Text("The flash check overwrites the whole device with test patterns and reads them back, to detect bad blocks and fake-capacity drives. It destroys all data on the device; run it on its own button for a standalone check, or tick it inside Advanced options to check before writing.")
-					ui.Text("Administrator password").Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
-					ui.Text("Physical drives need administrator rights. When a write needs them, the confirmation dialog asks for your password and elevates only the writing step. Never run the app itself with sudo.")
-					ui.Text("First time? Try a disk image file").Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
-					ui.Text("Type a new name such as disk.img as the device path to write into a file instead. No USB drive and no password needed. It is the safest way to learn the flow.")
+					ui.Text(locales.HelpModeHeading()).Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
+					ui.Text(locales.HelpModeBody())
+					ui.Text(locales.HelpRepairHeading()).Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
+					ui.Text(locales.HelpRepairBody())
+					ui.Text(locales.HelpBulkHeading()).Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
+					ui.Text(locales.HelpBulkBody())
+					ui.Text(locales.HelpFlashHeading()).Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
+					ui.Text(locales.HelpFlashBody())
+					ui.Text(locales.AdministratorPasswordLabel()).Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
+					ui.Text(locales.HelpPasswordBody())
+					ui.Text(locales.HelpFirstTimeHeading()).Style(s.FontWeight(s.Bold)).Role(ui.RoleHeading).Level(2)
+					ui.Text(locales.HelpFirstTimeBody())
 				})
 			})
 			ui.Row().Style(s.Gap(8), s.Justify(s.End)).Children(func() {
-				ui.Button("Close").OnClick(func() { a.helpOpen.Set(false) })
+				ui.Button(locales.CloseButton()).OnClick(func() { a.helpOpen.Set(false) })
 			})
 		})
 	})
@@ -1985,7 +2140,7 @@ func (a *guiApp) requestFromSignals() (writeRequest, error) {
 	if v := strings.TrimSpace(a.espSize.Peek()); v != "" {
 		n, err := notwoe.ParseSize(v)
 		if err != nil || n <= 0 {
-			a.espSizeErr.Set(sizeFieldError("ESP size", v))
+			a.espSizeErr.Set(v)
 			return req, fmt.Errorf("invalid ESP size %q", v)
 		}
 		req.espSize = n
@@ -1993,7 +2148,7 @@ func (a *guiApp) requestFromSignals() (writeRequest, error) {
 	if v := strings.TrimSpace(a.espCluster.Peek()); v != "" {
 		n, err := notwoe.ParseSize(v)
 		if err != nil || n <= 0 {
-			a.espClusterErr.Set(sizeFieldError("ESP cluster size", v))
+			a.espClusterErr.Set(v)
 			return req, fmt.Errorf("invalid ESP cluster size %q", v)
 		}
 		req.espClusterSize = n
@@ -2001,7 +2156,7 @@ func (a *guiApp) requestFromSignals() (writeRequest, error) {
 	if v := strings.TrimSpace(a.dataCluster.Peek()); v != "" {
 		n, err := notwoe.ParseSize(v)
 		if err != nil || n <= 0 {
-			a.dataClusterErr.Set(sizeFieldError("data cluster size", v))
+			a.dataClusterErr.Set(v)
 			return req, fmt.Errorf("invalid data cluster size %q", v)
 		}
 		req.dataClusterSize = n
@@ -2009,7 +2164,7 @@ func (a *guiApp) requestFromSignals() (writeRequest, error) {
 	if v := strings.TrimSpace(a.deviceSize.Peek()); v != "" {
 		n, err := notwoe.ParseSize(v)
 		if err != nil || n <= 0 {
-			a.deviceSizeErr.Set(sizeFieldError("device size", v))
+			a.deviceSizeErr.Set(v)
 			return req, fmt.Errorf("invalid device size %q", v)
 		}
 		req.deviceSize = n
@@ -2024,11 +2179,11 @@ func (a *guiApp) requestFromSignals() (writeRequest, error) {
 // re-prepares on its side). A rejected password reopens the password
 // dialog and reports errAuthReopened. Otherwise execute runs the
 // prepared operation in-process.
-func (a *guiApp) executeConfirmed(ctx *ui.Context, req writeRequest, needsPw bool, pw string, execute func(prog *notwoe.ProgressReporter) (string, error)) (string, error) {
+func (a *guiApp) executeConfirmed(ctx *ui.Context, req writeRequest, needsPw bool, pw string, execute func(prog *notwoe.ProgressReporter) (opResult, error)) (opResult, error) {
 	onProg := func(frac float64, phase string) {
 		ctx.Post(func() {
 			a.progress.Set(frac)
-			a.phase.Set(phase)
+			a.setPhaseText(phase)
 			if a.win != nil {
 				a.win.SetProgressBar(mygo.ProgressBar{Value: frac})
 			}
@@ -2038,13 +2193,13 @@ func (a *guiApp) executeConfirmed(ctx *ui.Context, req writeRequest, needsPw boo
 		onProg(frac, phase)
 	}).CancelWhen(func() bool { return a.cancelOp.Load() })
 	if needsPw {
-		result, err := a.runElevated(req, pw, onProg)
+		out, err := a.runElevated(req, pw, onProg)
 		prog.Finish()
 		if err != nil && errors.Is(err, errAuthFailed) && !a.cancelOp.Load() && !errors.Is(err, notwoe.ErrCancelled) {
-			a.reopenAuthDialog(ctx, req, "Incorrect password. Please try again.")
-			return "", errAuthReopened
+			a.reopenAuthDialog(ctx, req, locales.IncorrectPassword())
+			return opResult{}, errAuthReopened
 		}
-		return result, err
+		return out, err
 	}
 	result, err := execute(prog)
 	prog.Finish()
@@ -2062,7 +2217,7 @@ func (a *guiApp) reopenAuthDialog(ctx *ui.Context, req writeRequest, msg string)
 		a.authPassword.Set("")
 		a.authError.Set(msg)
 		a.progress.Set(0)
-		a.phase.Set("Waiting for administrator password…")
+		a.phase.Set(locales.WaitingForPassword())
 		a.setStatus(msg, 1)
 		if a.win != nil {
 			a.win.SetProgressBar(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
@@ -2080,7 +2235,7 @@ func (a *guiApp) writeFailed(ctx *ui.Context, req writeRequest, err error) {
 			a.writing.Set(false)
 			a.progress.Set(0)
 			a.phase.Set("")
-			a.setStatus(cancelledStatus, 1)
+			a.setStatus(cancelledStatus(), 1)
 			a.clearTaskbarProgress()
 		})
 		return
@@ -2096,7 +2251,7 @@ func (a *guiApp) writeFailed(ctx *ui.Context, req writeRequest, err error) {
 			a.authPassword.Set("")
 			a.authError.Set("")
 			a.authOpen.Set(true)
-			a.phase.Set("Waiting for administrator password…")
+			a.phase.Set(locales.WaitingForPassword())
 			a.setStatus("", 0) // phase line already says it; don't duplicate
 		})
 		return
@@ -2129,13 +2284,13 @@ func (a *guiApp) startBulkWrite() {
 	}
 	targets := slices.Clone(a.bulkTargets.Peek())
 	if len(targets) == 0 {
-		a.setStatus("Add at least one device in Bulk mode.", 1)
+		a.setStatus(locales.AddAtLeastOneDevice(), 1)
 		return
 	}
 	a.cancelOp.Store(false)
 	a.writing.Set(true)
 	a.progress.Set(0)
-	a.phase.Set("Preparing…")
+	a.phase.Set(locales.Preparing())
 	a.setStatus("", 0) // phase line already says it; don't duplicate
 	if a.win != nil {
 		a.win.SetProgressBar(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
@@ -2144,8 +2299,9 @@ func (a *guiApp) startBulkWrite() {
 		n := len(targets)
 		reqs := make([]writeRequest, n)
 		preps := make([]*preparedWrite, n)
-		summaries := make([]string, n)
+		summaries := make([]func() string, n)
 		results := make([]string, n)
+		verified := make([]bool, n)
 		errs := make([]error, n)
 		var elevatedIdx []int
 		var failures []string
@@ -2161,14 +2317,14 @@ func (a *guiApp) startBulkWrite() {
 					// execute-time permission failure.
 					errs[i] = perr
 					elevatedIdx = append(elevatedIdx, i)
-					summaries[i] = fmt.Sprintf("Device: %s (needs administrator rights; will be written elevated)", deviceDisplayName(t))
+					summaries[i] = func() string { return locales.BulkQueuedSummary(deviceDisplayName(t)) }
 					continue
 				}
 				failures = append(failures, fmt.Sprintf("%s: %v", deviceDisplayName(t), perr))
 				continue
 			}
 			preps[i] = prep
-			summaries[i] = prep.summary
+			summaries[i] = summaryRenderOr(prep.summaryRender, prep.summary)
 		}
 		if len(failures) > 0 {
 			for _, p := range preps {
@@ -2180,12 +2336,18 @@ func (a *guiApp) startBulkWrite() {
 				a.writing.Set(false)
 				a.progress.Set(0)
 				a.phase.Set("")
-				a.setStatus(fmt.Sprintf("Bulk write stopped before writing anything. %d of %d devices failed preflight:\n%s\nUntick those devices and try again. The rest passed.", len(failures), n, strings.Join(failures, "\n")), 1)
+				a.setStatus(locales.BulkStoppedPreflight(len(failures), n, strings.Join(failures, "\n")), 1)
 				a.clearTaskbarProgress()
 			})
 			return
 		}
-		joined := fmt.Sprintf("BULK WRITE: this image will be written to %d devices.\n\n%s", n, strings.Join(summaries, "\n---\n"))
+		joinedRender := func() string {
+			parts := make([]string, n)
+			for i, render := range summaries {
+				parts[i] = render()
+			}
+			return locales.BulkWriteHeader(n, strings.Join(parts, "\n---\n"))
+		}
 		// Devices predicted to need administrator rights (physical and
 		// not writable, or already queued elevated at preflight) get
 		// their password from the warning dialog itself, so the batch
@@ -2198,7 +2360,7 @@ func (a *guiApp) startBulkWrite() {
 				needsPwAny = true
 			}
 		}
-		pw, ok := a.confirm(ctx, "bulk", joined, needsPwAny)
+		pw, ok := a.confirm(ctx, "bulk", joinedRender, needsPwAny)
 		if !ok {
 			for _, p := range preps {
 				if p != nil {
@@ -2209,7 +2371,7 @@ func (a *guiApp) startBulkWrite() {
 				a.writing.Set(false)
 				a.progress.Set(0)
 				a.phase.Set("")
-				a.setStatus("Cancelled.", 0)
+				a.setStatus(locales.CancelledShort(), 0)
 				a.clearTaskbarProgress()
 			})
 			return
@@ -2219,7 +2381,7 @@ func (a *guiApp) startBulkWrite() {
 				overall := (float64(i) + frac) / float64(n)
 				ctx.Post(func() {
 					a.progress.Set(overall)
-					a.phase.Set(fmt.Sprintf("Device %d of %d: %s", i+1, n, phase))
+					a.phase.Set(locales.DeviceOfPhase(i+1, n, translatePhase(phase)))
 					if a.win != nil {
 						a.win.SetProgressBar(mygo.ProgressBar{Value: overall})
 					}
@@ -2243,11 +2405,12 @@ func (a *guiApp) startBulkWrite() {
 					errs[i] = errBulkNotAttempted
 					continue
 				}
-				res, rerr := a.runElevated(reqs[i], pw, progFunc(i))
+				out, rerr := a.runElevated(reqs[i], pw, progFunc(i))
 				executed[i] = true
 				switch {
 				case rerr == nil:
-					results[i] = res
+					results[i] = out.text
+					verified[i] = out.verified
 				case a.cancelOp.Load() || errors.Is(rerr, notwoe.ErrCancelled):
 					errs[i] = notwoe.ErrCancelled
 				case errors.Is(rerr, errAuthFailed):
@@ -2276,7 +2439,8 @@ func (a *guiApp) startBulkWrite() {
 			executed[i] = true
 			switch {
 			case werr == nil:
-				results[i] = res
+				results[i] = res.text
+				verified[i] = res.verified
 			case a.cancelOp.Load() || errors.Is(werr, notwoe.ErrCancelled):
 				errs[i] = notwoe.ErrCancelled
 			case isPermissionError(werr):
@@ -2292,7 +2456,7 @@ func (a *guiApp) startBulkWrite() {
 			}
 		}
 		slices.Sort(elevatedIdx)
-		bulk := &bulkPending{targets: targets, results: results, errs: errs, elevatedIdx: elevatedIdx}
+		bulk := &bulkPending{targets: targets, results: results, verified: verified, errs: errs, elevatedIdx: elevatedIdx}
 		if len(elevatedIdx) > 0 && !a.cancelOp.Load() {
 			for _, idx := range elevatedIdx {
 				bulk.reqs = append(bulk.reqs, reqs[idx])
@@ -2309,13 +2473,13 @@ func (a *guiApp) startBulkWrite() {
 				a.pendingBulk = bulk
 				a.authPassword.Set("")
 				if authRejected {
-					a.authError.Set("Incorrect password. Please try again.")
-					a.setStatus("Incorrect password. Please try again.", 1)
+					a.authError.Set(locales.IncorrectPassword())
+					a.setStatus(locales.IncorrectPassword(), 1)
 				} else {
 					a.authError.Set("")
 				}
 				a.authOpen.Set(true)
-				a.phase.Set("Waiting for administrator password…")
+				a.phase.Set(locales.WaitingForPassword())
 			})
 			return
 		}
@@ -2346,7 +2510,7 @@ func (a *guiApp) startWrite() {
 	a.cancelOp.Store(false)
 	a.writing.Set(true)
 	a.progress.Set(0)
-	a.phase.Set("Preparing…")
+	a.phase.Set(locales.Preparing())
 	a.setStatus("", 0) // phase line already says it; don't duplicate
 	if a.win != nil {
 		a.win.SetProgressBar(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
@@ -2359,14 +2523,14 @@ func (a *guiApp) startWrite() {
 			return
 		}
 		needsPw := a.needsPassword(req.devicePath)
-		pw, ok := a.confirm(ctx, "write", prep.summary, needsPw)
+		pw, ok := a.confirm(ctx, "write", summaryRenderOr(prep.summaryRender, prep.summary), needsPw)
 		if !ok {
 			prep.close()
 			ctx.Post(func() {
 				a.writing.Set(false)
 				a.progress.Set(0)
 				a.phase.Set("")
-				a.setStatus("Cancelled.", 0)
+				a.setStatus(locales.CancelledShort(), 0)
 				a.clearTaskbarProgress()
 			})
 			return
@@ -2376,15 +2540,15 @@ func (a *guiApp) startWrite() {
 			fail(notwoe.ErrCancelled)
 			return
 		}
-		var resultText string
+		var out opResult
 		var werr error
 		if needsPw {
 			// The warning dialog already collected the password: run
 			// only the write elevated, no second prompt.
 			prep.close()
-			resultText, werr = a.executeConfirmed(ctx, req, true, pw, nil)
+			out, werr = a.executeConfirmed(ctx, req, true, pw, nil)
 		} else {
-			resultText, werr = a.executeConfirmed(ctx, req, false, "", prep.execute)
+			out, werr = a.executeConfirmed(ctx, req, false, "", prep.execute)
 		}
 		if errors.Is(werr, errAuthReopened) {
 			return
@@ -2396,7 +2560,9 @@ func (a *guiApp) startWrite() {
 		ctx.Post(func() {
 			a.writing.Set(false)
 			a.clearTaskbarProgress()
-			a.setStatus(resultText, 2)
+			a.setStatus(out.text, 2)
+			a.statusRender = out.render
+			a.statusLeadKind.Set(out.leadKind)
 		})
 	}()
 }
@@ -2430,38 +2596,40 @@ func ipcTempDir() (string, error) {
 // (the write-helper subcommand of this binary, started via pkexec /
 // an administrator prompt / UAC) and streams its progress back through
 // onProgress. The GUI process itself stays unprivileged and open.
-func (a *guiApp) runElevatedHelper(req writeRequest, password string, onProgress func(frac float64, phase string)) (string, error) {
+func (a *guiApp) runElevatedHelper(req writeRequest, password string, onProgress func(frac float64, phase string)) (opResult, error) {
 	ipcDir, err := ipcTempDir()
 	if err != nil {
-		return "", err
+		return opResult{}, err
 	}
 	defer os.RemoveAll(ipcDir)
 	reqPath := filepath.Join(ipcDir, "request.json")
 	reqFile, err := os.OpenFile(reqPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
-		return "", err
+		return opResult{}, err
 	}
-	data, err := json.Marshal(fromRequest(req))
+	hreq := fromRequest(req)
+	hreq.Locale = mygo.App.Locale()
+	data, err := json.Marshal(hreq)
 	if err != nil {
 		reqFile.Close()
-		return "", err
+		return opResult{}, err
 	}
 	if _, err := reqFile.Write(data); err != nil {
 		reqFile.Close()
-		return "", err
+		return opResult{}, err
 	}
 	reqFile.Close()
 
 	progPath := filepath.Join(ipcDir, "progress.jsonl")
 	progFile, err := os.OpenFile(progPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
-		return "", err
+		return opResult{}, err
 	}
 	progFile.Close()
 
 	wait, waitable, err := startElevatedHelper(reqPath, progPath, password)
 	if err != nil {
-		return "", fmt.Errorf("starting elevated writer: %w", err)
+		return opResult{}, localizedErr(locales.StartingElevatedWriter(err.Error()), err)
 	}
 	var doneCh chan error
 	if waitable {
@@ -2482,14 +2650,14 @@ func (a *guiApp) runElevatedHelper(req writeRequest, password string, onProgress
 		}
 		// drain reads any new complete progress lines. done reports
 		// whether the finished line was seen.
-		drain := func() (done bool, result string, err error) {
+		drain := func() (done bool, result opResult, err error) {
 			f, oerr := os.Open(progPath)
 			if oerr != nil {
-				return false, "", nil
+				return false, opResult{}, nil
 			}
 			defer f.Close()
 			if _, serr := f.Seek(offset, 0); serr != nil {
-				return false, "", nil
+				return false, opResult{}, nil
 			}
 			raw, _ := io.ReadAll(f)
 			text := string(raw)
@@ -2511,15 +2679,15 @@ func (a *guiApp) runElevatedHelper(req writeRequest, password string, onProgress
 				}
 				if pr.Finished {
 					if pr.Error != "" {
-						return true, "", fmt.Errorf("%s", pr.Error)
+						return true, opResult{}, fmt.Errorf("%s", pr.Error)
 					}
-					return true, pr.Result, nil
+					return true, opResult{text: pr.Result, leadKind: pr.LeadKind, verified: pr.Verified}, nil
 				}
 				if onProgress != nil {
 					onProgress(pr.Fraction, pr.Phase)
 				}
 			}
-			return false, "", nil
+			return false, opResult{}, nil
 		}
 		if done, result, derr := drain(); done {
 			return result, derr
@@ -2533,12 +2701,12 @@ func (a *guiApp) runElevatedHelper(req writeRequest, password string, onProgress
 				return result, derr
 			}
 			if werr != nil {
-				return "", werr
+				return opResult{}, werr
 			}
-			return "", fmt.Errorf("elevated writer exited without a result")
+			return opResult{}, errors.New(locales.ElevatedExitedWithoutResult())
 		case <-time.After(100 * time.Millisecond):
 			if time.Now().After(deadline) {
-				return "", fmt.Errorf("timed out waiting for elevated writer")
+				return opResult{}, errors.New(locales.ElevatedTimeout())
 			}
 		}
 	}
@@ -2556,9 +2724,9 @@ type updateInfo struct {
 // click downloads.
 func updateButtonLabel(url string, appImage bool) string {
 	if appImage && url != "" {
-		return "Download AppImage update"
+		return locales.DownloadAppImageUpdate()
 	}
-	return "Open release page"
+	return locales.OpenReleasePage()
 }
 
 // updateStatusText fetches the latest stable release and renders the
@@ -2569,12 +2737,12 @@ func (a *guiApp) updateStatusText(ctx context.Context) (updateInfo, error) {
 		return updateInfo{}, err
 	}
 	if notwoe.UpdateAvailable(notwoe.Version, info.TagName) {
-		return updateInfo{text: "Update available: " + info.TagName, url: info.HTMLURL}, nil
+		return updateInfo{text: locales.UpdateAvailableLine(info.TagName), url: info.HTMLURL}, nil
 	}
 	if _, ok := notwoe.CompareVersions(notwoe.Version, info.TagName); !ok {
-		return updateInfo{text: "Latest: " + info.TagName + " (dev build)"}, nil
+		return updateInfo{text: locales.LatestDevBuildLine(info.TagName)}, nil
 	}
-	return updateInfo{text: "Up to date (" + notwoe.Version + ")"}, nil
+	return updateInfo{text: locales.UpToDateLine(notwoe.Version)}, nil
 }
 
 // startRepair rewrites the target's EFI System Partition from the
@@ -2596,7 +2764,7 @@ func (a *guiApp) startRepair() {
 	a.cancelOp.Store(false)
 	a.writing.Set(true)
 	a.progress.Set(0)
-	a.phase.Set("Preparing…")
+	a.phase.Set(locales.Preparing())
 	a.setStatus("", 0) // phase line already says it; don't duplicate
 	if a.win != nil {
 		a.win.SetProgressBar(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
@@ -2609,12 +2777,12 @@ func (a *guiApp) startRepair() {
 			return
 		}
 		needsPw := a.needsPassword(req.devicePath)
-		pw, ok := a.confirm(ctx, "repair", prep.summary, needsPw)
+		pw, ok := a.confirm(ctx, "repair", summaryRenderOr(prep.summaryRender, prep.summary), needsPw)
 		if !ok {
 			prep.close()
 			ctx.Post(func() {
 				a.writing.Set(false)
-				a.setStatus("Cancelled.", 0)
+				a.setStatus(locales.CancelledShort(), 0)
 				a.clearTaskbarProgress()
 			})
 			return
@@ -2624,13 +2792,13 @@ func (a *guiApp) startRepair() {
 			fail(notwoe.ErrCancelled)
 			return
 		}
-		var result string
+		var out opResult
 		var rerr error
 		if needsPw {
 			prep.close()
-			result, rerr = a.executeConfirmed(ctx, req, true, pw, nil)
+			out, rerr = a.executeConfirmed(ctx, req, true, pw, nil)
 		} else {
-			result, rerr = a.executeConfirmed(ctx, req, false, "", prep.executeRepair)
+			out, rerr = a.executeConfirmed(ctx, req, false, "", prep.executeRepair)
 		}
 		if errors.Is(rerr, errAuthReopened) {
 			return
@@ -2642,7 +2810,9 @@ func (a *guiApp) startRepair() {
 		ctx.Post(func() {
 			a.writing.Set(false)
 			a.clearTaskbarProgress()
-			a.setStatus(result, 2)
+			a.setStatus(out.text, 2)
+			a.statusRender = out.render
+			a.statusLeadKind.Set(out.leadKind)
 		})
 	}()
 }
@@ -2663,13 +2833,13 @@ func (a *guiApp) startCheck() {
 		action:          "check",
 	}
 	if req.devicePath == "" {
-		a.setStatus("Choose a device to check flash integrity.", 1)
+		a.setStatus(locales.ChooseDeviceToCheckIntegrity(), 1)
 		return
 	}
 	a.cancelOp.Store(false)
 	a.writing.Set(true)
 	a.progress.Set(0)
-	a.phase.Set("Preparing…")
+	a.phase.Set(locales.Preparing())
 	a.setStatus("", 0) // phase line already says it; don't duplicate
 	if a.win != nil {
 		a.win.SetProgressBar(mygo.ProgressBar{State: mygo.ProgressIndeterminate})
@@ -2682,13 +2852,13 @@ func (a *guiApp) startCheck() {
 			return
 		}
 		needsPw := a.needsPassword(req.devicePath)
-		pw, ok := a.confirm(ctx, "check", prep.summary, needsPw)
+		pw, ok := a.confirm(ctx, "check", summaryRenderOr(prep.summaryRender, prep.summary), needsPw)
 		if !ok {
 			ctx.Post(func() {
 				a.writing.Set(false)
 				a.progress.Set(0)
 				a.phase.Set("")
-				a.setStatus("Cancelled.", 0)
+				a.setStatus(locales.CancelledShort(), 0)
 				a.clearTaskbarProgress()
 			})
 			return
@@ -2697,12 +2867,12 @@ func (a *guiApp) startCheck() {
 			fail(notwoe.ErrCancelled)
 			return
 		}
-		var result string
+		var out opResult
 		var rerr error
 		if needsPw {
-			result, rerr = a.executeConfirmed(ctx, req, true, pw, nil)
+			out, rerr = a.executeConfirmed(ctx, req, true, pw, nil)
 		} else {
-			result, rerr = a.executeConfirmed(ctx, req, false, "", prep.executeCheck)
+			out, rerr = a.executeConfirmed(ctx, req, false, "", prep.executeCheck)
 		}
 		if errors.Is(rerr, errAuthReopened) {
 			return
@@ -2714,7 +2884,9 @@ func (a *guiApp) startCheck() {
 		ctx.Post(func() {
 			a.writing.Set(false)
 			a.clearTaskbarProgress()
-			a.setStatus(result, 2)
+			a.setStatus(out.text, 2)
+			a.statusRender = out.render
+			a.statusLeadKind.Set(out.leadKind)
 		})
 	}()
 }
@@ -2722,6 +2894,18 @@ func (a *guiApp) startCheck() {
 func (a *guiApp) clearTaskbarProgress() {
 	if a.win != nil {
 		a.win.SetProgressBar(mygo.ProgressBar{})
+	}
+}
+
+// initialLocaleChoice returns the language the user previously chose
+// in the picker (MyGo persists it), normalized to one of the shipped
+// catalogs, or "" to follow the system language.
+func initialLocaleChoice() string {
+	switch mygo.App.ChosenLocale() {
+	case "en", "id", "zh-Hans", "zh-Hant", "ja", "ru", "ar", "de", "es", "fr":
+		return mygo.App.ChosenLocale()
+	default:
+		return ""
 	}
 }
 
@@ -2739,6 +2923,7 @@ func main() {
 		// Stated explicitly rather than relying on the unset default,
 		// and set here where the app loop is running.
 		mygo.Theme.SetSource(mygo.ThemeSystem)
+		a.langChoice.Set(initialLocaleChoice())
 		a.win = mygo.NewWindow(mygo.WindowOptions{
 			Title:     "notwoe",
 			Width:     760,

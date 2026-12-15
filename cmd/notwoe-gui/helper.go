@@ -10,12 +10,14 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/egoist/mygo"
 	"os"
 
 	"github.com/rizdarmwn/notwoe"
 )
 
 type helperRequest struct {
+	Locale          string `json:"locale,omitempty"` // app language tag; the helper says its texts in it
 	Action          string `json:"action,omitempty"` // "write" (default) or "repair"
 	ImagePath       string `json:"imagePath"`
 	DevicePath      string `json:"devicePath"`
@@ -91,6 +93,8 @@ type helperProgress struct {
 	Done     int64   `json:"done,omitempty"`
 	Total    int64   `json:"total,omitempty"`
 	Result   string  `json:"result,omitempty"`
+	LeadKind string  `json:"leadKind,omitempty"` // opResult lead kind, rendered in the GUI's language
+	Verified bool    `json:"verified,omitempty"`
 	Error    string  `json:"error,omitempty"`
 	Finished bool    `json:"finished,omitempty"`
 }
@@ -125,6 +129,9 @@ func runWriteHelper(reqPath, progPath string) int {
 	if err := json.Unmarshal(data, &hreq); err != nil {
 		return fail(fmt.Errorf("parsing request: %w", err))
 	}
+	if hreq.Locale != "" {
+		mygo.App.SetLocale(hreq.Locale)
+	}
 	prog := notwoe.NewProgress(nil, false, 0).OnProgress(func(frac float64, phase string, done, total int64) {
 		emit(helperProgress{Fraction: frac, Phase: phase, Done: done, Total: total})
 	}).CancelWhen(func() bool {
@@ -135,30 +142,32 @@ func runWriteHelper(reqPath, progPath string) int {
 		return err == nil
 	})
 	var result string
+	var out opResult
 	if hreq.Action == "repair" {
 		var prep *preparedRepair
 		prep, err = prepareRepair(hreq.toRequest())
 		if err == nil {
 			defer prep.close()
-			result, err = prep.executeRepair(prog)
+			out, err = prep.executeRepair(prog)
 		}
 	} else if hreq.Action == "check" {
 		var prep *preparedCheck
 		prep, err = prepareCheck(hreq.toRequest())
 		if err == nil {
-			result, err = prep.executeCheck(prog)
+			out, err = prep.executeCheck(prog)
 		}
 	} else {
 		var prep *preparedWrite
 		prep, err = prepareWrite(hreq.toRequest())
 		if err == nil {
-			result, err = prep.execute(prog)
+			out, err = prep.execute(prog)
 		}
 	}
+	result = out.text
 	prog.Finish()
 	if err != nil {
 		return fail(err)
 	}
-	emit(helperProgress{Finished: true, Result: result})
+	emit(helperProgress{Finished: true, Result: result, LeadKind: out.leadKind, Verified: out.verified})
 	return 0
 }

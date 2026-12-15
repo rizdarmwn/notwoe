@@ -195,7 +195,7 @@ func buildWindowsDataPlanInputs(src *Source, layout string, splitMax int64) ([]p
 			if isWIMSplitPartOf(f.Path, sf.Path) {
 				count++
 				if f.Size > fat32MaxFileSize {
-					return nil, info, fmt.Errorf("split WIM part %s is %s, over FAT32's %s file limit; the single-FAT32 layout cannot store it (use the standard exFAT layout)", f.Path, FormatBytes(f.Size), FormatBytes(fat32MaxFileSize))
+					return nil, info, &SplitWIMPartTooLargeError{Path: f.Path, Size: f.Size}
 				}
 			}
 		}
@@ -208,7 +208,7 @@ func buildWindowsDataPlanInputs(src *Source, layout string, splitMax int64) ([]p
 		return sourcePlanInputs(src, src.Files()), info, nil
 	}
 	if !strings.HasSuffix(lower, ".wim") && !strings.HasSuffix(lower, ".esd") {
-		return nil, info, fmt.Errorf("install image %s (%s) exceeds FAT32's file limit and is not a .wim/.esd file that can be split", sf.Path, FormatBytes(sf.Size))
+		return nil, info, &InstallExceedsFAT32Error{Path: sf.Path, Size: sf.Size}
 	}
 	ra, err := src.OpenReaderAt(sf)
 	if err != nil {
@@ -314,11 +314,11 @@ func fat32SectorsFromBytes(n int64) (uint32, error) {
 		return 0, nil
 	}
 	if n < 512 || n%512 != 0 || n > 64<<10 {
-		return 0, fmt.Errorf("invalid FAT32 cluster size %s (want a power of two between 512B and 64KiB)", FormatBytes(n))
+		return 0, &InvalidClusterSizeError{Size: n}
 	}
 	spc := uint32(n / 512)
 	if spc&(spc-1) != 0 {
-		return 0, fmt.Errorf("invalid FAT32 cluster size %s (want a power of two between 512B and 64KiB)", FormatBytes(n))
+		return 0, &InvalidClusterSizeError{Size: n}
 	}
 	return spc, nil
 }
@@ -330,7 +330,7 @@ func exfatClusterFromBytes(n int64) (uint32, error) {
 		return 0, nil
 	}
 	if n < 512 || n > 32<<20 || (n&(n-1)) != 0 {
-		return 0, fmt.Errorf("invalid exFAT cluster size %s (want a power of two between 512B and 32MiB)", FormatBytes(n))
+		return 0, &InvalidClusterSizeError{Size: n, ExFAT: true}
 	}
 	return uint32(n), nil
 }
@@ -345,7 +345,7 @@ func normalizeDataFormat(f string) (string, error) {
 	if f == "exfat" || f == "fat32" {
 		return f, nil
 	}
-	return "", fmt.Errorf("invalid data format %q (want exfat or fat32)", f)
+	return "", &InvalidOptionError{Kind: "dataformat", Value: f}
 }
 
 // dataFormatDisplay is the human-readable name of a data format.
@@ -368,7 +368,7 @@ func normalizeLayoutOptions(opts WindowsOptions) (layout, bootMode, dataFormat s
 		layout = "single-fat32"
 	case "standard":
 	default:
-		return "", "", "", 0, fmt.Errorf("invalid layout %q (want standard or single-fat32)", opts.Layout)
+		return "", "", "", 0, &InvalidOptionError{Kind: "layout", Value: opts.Layout}
 	}
 	bootMode = strings.ToLower(strings.TrimSpace(opts.BootMode))
 	switch bootMode {
@@ -378,12 +378,12 @@ func normalizeLayoutOptions(opts WindowsOptions) (layout, bootMode, dataFormat s
 		bootMode = "legacy"
 	case "uefi", "legacy":
 	default:
-		return "", "", "", 0, fmt.Errorf("invalid boot mode %q (want uefi or legacy)", opts.BootMode)
+		return "", "", "", 0, &InvalidOptionError{Kind: "bootmode", Value: opts.BootMode}
 	}
 	if layout == "single-fat32" {
 		raw := strings.ToLower(strings.TrimSpace(opts.DataFormat))
 		if raw != "" && raw != "fat32" {
-			return "", "", "", 0, fmt.Errorf("invalid data format %q for the single-fat32 layout (the single partition is always FAT32)", opts.DataFormat)
+			return "", "", "", 0, &InvalidOptionError{Kind: "dataformat-single", Value: opts.DataFormat}
 		}
 		dataFormat = "fat32"
 	} else {
@@ -394,13 +394,13 @@ func normalizeLayoutOptions(opts WindowsOptions) (layout, bootMode, dataFormat s
 	}
 	splitMax = opts.SplitPartSize
 	if splitMax < 0 {
-		return "", "", "", 0, fmt.Errorf("invalid split part size %s", FormatBytes(splitMax))
+		return "", "", "", 0, &InvalidSplitPartSizeError{Size: splitMax}
 	}
 	if splitMax == 0 {
 		splitMax = fat32MaxFileSize
 	}
 	if splitMax > fat32MaxFileSize {
-		return "", "", "", 0, fmt.Errorf("split part size %s exceeds FAT32's maximum file size (%s)", FormatBytes(opts.SplitPartSize), FormatBytes(fat32MaxFileSize))
+		return "", "", "", 0, &SplitPartSizeExceedsError{Size: opts.SplitPartSize}
 	}
 	if _, err := normalizeIntegrityPasses(opts.IntegrityPasses); err != nil {
 		return "", "", "", 0, err
@@ -414,14 +414,14 @@ func ComputeWindowsLayout(src *Source, deviceSize int64, opts WindowsOptions) (*
 		style = "gpt"
 	}
 	if style != "gpt" && style != "mbr" {
-		return nil, fmt.Errorf("invalid partition style %q (want gpt or mbr)", opts.PartitionStyle)
+		return nil, &InvalidOptionError{Kind: "partstyle", Value: opts.PartitionStyle}
 	}
 	layoutKind, bootMode, dataFormat, splitMax, err := normalizeLayoutOptions(opts)
 	if err != nil {
 		return nil, err
 	}
 	if bootMode == "legacy" && style != "mbr" {
-		return nil, fmt.Errorf("legacy BIOS boot requires an MBR partition table (use --partition-style mbr, or --boot-mode uefi with GPT)")
+		return nil, &LegacyNeedsMBRError{}
 	}
 	espSpc, err := fat32SectorsFromBytes(opts.ESPClusterSize)
 	if err != nil {
@@ -447,7 +447,7 @@ func ComputeWindowsLayout(src *Source, deviceSize int64, opts WindowsOptions) (*
 	}
 	win := src.info.Windows
 	if !win.IsWindows && !opts.Force {
-		return nil, fmt.Errorf("image does not look like a Windows installation medium (install image: %q, UEFI boot file: %q, boot.wim: %q); pass --force to override, or use --mode dd", win.InstallImage, win.UEFIBootFile, win.BootWimFile)
+		return nil, &NotWindowsImageError{InstallImage: win.InstallImage, UEFIBootFile: win.UEFIBootFile, BootWIM: win.BootWimFile}
 	}
 	label := sanitizeLabel(opts.Label, 11)
 	if label == "" {
@@ -458,7 +458,7 @@ func ComputeWindowsLayout(src *Source, deviceSize int64, opts WindowsOptions) (*
 	}
 	espFiles := espFilesForWindows(src.Files())
 	if len(espFiles) == 0 && !opts.Force {
-		return nil, fmt.Errorf("no UEFI boot files (efi/) found in image; cannot create a bootable Windows USB in windows mode (use --mode dd)")
+		return nil, &NoUEFIBootFilesError{}
 	}
 	// Plans for sizing (readers not invoked by planners).
 	espPlans, _ := trackedPlanFiles(src, espFiles, false)
@@ -495,25 +495,25 @@ func ComputeWindowsLayout(src *Source, deviceSize int64, opts WindowsOptions) (*
 	}
 	TotalSectors := uint64(deviceSize) / 512
 	if style == "mbr" && TotalSectors > 0xFFFFFFFF {
-		return nil, fmt.Errorf("device larger than 2 TiB cannot use MBR; use --partition-style gpt")
+		return nil, &DeviceTooLargeForMBRError{}
 	}
 	const FirstStart = uint64(2048) // 1 MiB alignment
 	if layoutKind == "single-fat32" {
 		var avail uint64
 		if style == "gpt" {
 			if TotalSectors <= 33 {
-				return nil, fmt.Errorf("device too small (%s)", FormatBytes(deviceSize))
+				return nil, &DeviceTooSmallError{Size: deviceSize}
 			}
 			avail = (TotalSectors - 33) - FirstStart
 		} else {
 			if TotalSectors <= FirstStart {
-				return nil, fmt.Errorf("device too small (%s)", FormatBytes(deviceSize))
+				return nil, &DeviceTooSmallError{Size: deviceSize}
 			}
 			avail = TotalSectors - FirstStart
 		}
 		dataSectors := avail &^ 2047 // align down to 1 MiB
 		if int64(dataSectors*512) < DataRequired {
-			return nil, fmt.Errorf("device too small: the single-FAT32 layout needs at least %s but device is %s", FormatBytes(DataRequired), FormatBytes(deviceSize))
+			return nil, &LayoutTooSmallError{Single: true, Needed: DataRequired, Size: deviceSize}
 		}
 		return &WindowsLayout{
 			Label:             label,
@@ -538,7 +538,7 @@ func ComputeWindowsLayout(src *Source, deviceSize int64, opts WindowsOptions) (*
 	if opts.ESPSize > 0 {
 		espSize = opts.ESPSize
 		if espSize < ESPRequired {
-			return nil, fmt.Errorf("--esp-size %s is too small: ESP contents need at least %s", FormatBytes(espSize), FormatBytes(ESPRequired))
+			return nil, &ESPTooSmallError{ESPSize: espSize, Needed: ESPRequired}
 		}
 	} else {
 		overhead := int64(40 << 20)
@@ -553,19 +553,18 @@ func ComputeWindowsLayout(src *Source, deviceSize int64, opts WindowsOptions) (*
 	var avail uint64
 	if style == "gpt" {
 		if TotalSectors <= 33 {
-			return nil, fmt.Errorf("device too small (%s)", FormatBytes(deviceSize))
+			return nil, &DeviceTooSmallError{Size: deviceSize}
 		}
 		avail = (TotalSectors - 33) - DataStart
 	} else {
 		if TotalSectors <= DataStart {
-			return nil, fmt.Errorf("device too small (%s)", FormatBytes(deviceSize))
+			return nil, &DeviceTooSmallError{Size: deviceSize}
 		}
 		avail = TotalSectors - DataStart
 	}
 	DataSectors := avail &^ 2047 // align down to 1 MiB
 	if int64(DataSectors*512) < DataRequired {
-		return nil, fmt.Errorf("device too small: Windows mode needs at least %s (ESP %s + data %s) but device is %s",
-			FormatBytes(espSize+DataRequired), FormatBytes(espSize), FormatBytes(DataRequired), FormatBytes(deviceSize))
+		return nil, &LayoutTooSmallError{Needed: espSize + DataRequired, Size: deviceSize, ESPSize: espSize, DataSize: DataRequired}
 	}
 	return &WindowsLayout{
 		Label:             label,

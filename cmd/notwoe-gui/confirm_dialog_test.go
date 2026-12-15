@@ -40,9 +40,9 @@ func confirmDialogSetup(t *testing.T) (*guiApp, *ui.Tester, []byte, string) {
 func countConfirms(a *guiApp) *atomic.Int32 {
 	var calls atomic.Int32
 	orig := a.dialogConfirm
-	a.confirm = func(ctx *ui.Context, kind, summary string, needsPassword bool) (string, bool) {
+	a.confirm = func(ctx *ui.Context, kind string, summaryRender func() string, needsPassword bool) (string, bool) {
 		calls.Add(1)
-		return orig(ctx, kind, summary, needsPassword)
+		return orig(ctx, kind, summaryRender, needsPassword)
 	}
 	return &calls
 }
@@ -162,14 +162,14 @@ func TestViewConfirmDialogCollectsPassword(t *testing.T) {
 	a.needsPassword = func(string) bool { return true }
 	var mu sync.Mutex
 	var elevatedPw []string
-	a.runElevated = func(req writeRequest, password string, onProgress func(frac float64, phase string)) (string, error) {
+	a.runElevated = func(req writeRequest, password string, onProgress func(frac float64, phase string)) (opResult, error) {
 		mu.Lock()
 		elevatedPw = append(elevatedPw, password)
 		mu.Unlock()
 		if onProgress != nil {
 			onProgress(1, "Writing image (DD)")
 		}
-		return "Done. Stubbed elevated write (DD mode, verified)", nil
+		return opResult{text: "Done. Stubbed elevated write (DD mode, verified)", verified: true}, nil
 	}
 
 	if err := tt.Click("Write…"); err != nil {
@@ -221,14 +221,14 @@ func TestViewConfirmDialogWrongPasswordReopensAuthDialog(t *testing.T) {
 	a.needsPassword = func(string) bool { return true }
 	var mu sync.Mutex
 	var passwords []string
-	a.runElevated = func(req writeRequest, password string, onProgress func(frac float64, phase string)) (string, error) {
+	a.runElevated = func(req writeRequest, password string, onProgress func(frac float64, phase string)) (opResult, error) {
 		mu.Lock()
 		passwords = append(passwords, password)
 		mu.Unlock()
 		if password != "secret123" {
-			return "", fmt.Errorf("%w: sudo: 1 incorrect password attempt", errAuthFailed)
+			return opResult{}, fmt.Errorf("%w: sudo: 1 incorrect password attempt", errAuthFailed)
 		}
-		return "Done. Stubbed elevated write (DD mode, verified)", nil
+		return opResult{text: "Done. Stubbed elevated write (DD mode, verified)", verified: true}, nil
 	}
 
 	if err := tt.Click("Write…"); err != nil {
